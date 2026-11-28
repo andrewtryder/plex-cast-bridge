@@ -133,8 +133,10 @@ def build_pubsub_dispatch(
     from starlette.concurrency import run_in_threadpool
 
     from .voice_cold_start import VoiceColdStart
+    from .voice_scenes import VoiceSceneExecutor
 
     cold_start = None
+    scene_executor = None
 
     async def dispatch(data: dict[str, Any]):
         if data["action"] == "play":
@@ -148,6 +150,18 @@ def build_pubsub_dispatch(
                     speaker=data.get("speaker"),
                     device_id=data.get("device_id"),
                 ),
+            )
+        if data["action"] == "activate_scene":
+            nonlocal scene_executor
+            if scene_executor is None:
+                scene_executor = VoiceSceneExecutor(
+                    cast=app.state.cast,
+                    plex_provider=lambda: getattr(app.state, "plex", None),
+                )
+            return await run_in_threadpool(
+                scene_executor.execute_pubsub_message,
+                data,
+                data.get("_bridge_pubsub_message_id"),
             )
         if data.get("action") == "resume" and data.get("device_id"):
             nonlocal cold_start

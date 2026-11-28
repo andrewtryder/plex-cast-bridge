@@ -596,7 +596,9 @@ def test_sync_emits_valid_scenes_and_leaves_speakers_unchanged(tmp_path, test_se
         handle_experimental_smart_home_request(sync_req, test_settings, ps, catalog_store=store)
     )
 
-    prod_speakers = prod_resp["payload"]["devices"]
+    prod_speakers = [
+        d for d in prod_resp["payload"]["devices"] if d["type"] == "action.devices.types.SPEAKER"
+    ]
     exp_devices = exp_resp["payload"]["devices"]
     exp_speakers = [d for d in exp_devices if d["type"] == "action.devices.types.SPEAKER"]
     exp_scenes = [d for d in exp_devices if d["type"] == "action.devices.types.SCENE"]

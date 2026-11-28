@@ -191,7 +191,11 @@ async def handle_experimental_smart_home_request(
             catalog_data,
             max_synced_scenes=max_synced_scenes,
         )
-        devices = list(base_resp.get("payload", {}).get("devices") or [])
+        devices = [
+            dev
+            for dev in (base_resp.get("payload", {}).get("devices") or [])
+            if dev.get("type") != "action.devices.types.SCENE"
+        ]
         devices.extend(scene_devices)
         base_resp["payload"]["devices"] = devices
         return base_resp

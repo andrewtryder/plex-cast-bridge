@@ -57,7 +57,7 @@ if not log.handlers and not logging.getLogger().handlers:
     handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
     log.addHandler(handler)
 
-VALID_ACTIONS = {"play", "pause", "resume", "next", "previous", "stop", "volume", "mute"}
+VALID_ACTIONS = {"play", "pause", "resume", "next", "previous", "stop", "volume", "mute", "activate_scene"}
 MAX_MESSAGE_RETRIES = 3
 
 
@@ -78,6 +78,15 @@ class PubSubWorker:
                     raise ValueError(f"Invalid Pub/Sub action: {action if isinstance(data, dict) else data}")
                 if action == "play" and not isinstance(data.get("query"), str):
                     raise ValueError("Play requires a query")
+                if action == "activate_scene":
+                    scene_id = data.get("scene_id")
+                    device_id = data.get("device_id")
+                    if not isinstance(scene_id, str) or not scene_id.startswith("plex-scene:"):
+                        raise ValueError("activate_scene requires a valid scene_id")
+                    if not isinstance(device_id, str) or not device_id.strip():
+                        raise ValueError("activate_scene requires a device_id")
+                    if any(field in data for field in ("query", "volume", "relative_volume", "mute")):
+                        raise ValueError("activate_scene cannot include transport or query fields")
                 if action == "mute" and not isinstance(data.get("mute"), bool):
                     raise ValueError("Mute requires a boolean mute value")
                 if action == "mute" and any(field in data for field in ("volume", "relative_volume")):
