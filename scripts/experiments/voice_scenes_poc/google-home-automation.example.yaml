@@ -1,0 +1,45 @@
+# Example Google Home Script Editor automations for Plex Cast Bridge Voice Scenes.
+#
+# IMPORTANT STATUS NOTICE:
+# All spoken phrases below are UNVERIFIED on physical Google Nest hardware.
+# Do not treat them as tested voice routing until observed in an approved
+# hardware test following docs/voice-cold-start-acceptance.md and
+# scripts/experiments/voice_scenes_poc_report.md.
+#
+# Schema references:
+# - https://developers.home.google.com/automations/schema/reference/entity/assistant/ok_google_event
+# - https://developers.home.google.com/automations/schema/reference/entity/sht_device/activate_scene_command
+#
+# Replace `<Scene Name - Room>` with the exact device label shown in the
+# Google Home app after syncing your personal `[test]` integration.
+
+metadata:
+  name: Plex Cast Bridge Voice Scene Presets (UNVERIFIED Example)
+  description: >
+    Example routines mapping fixed spoken phrases to Google Home Scene
+    activations for Plex Cast Bridge presets. Unverified on physical hardware.
+
+automations:
+  # UNVERIFIED on physical hardware: fixed phrase -> library shuffle preset
+  - starters:
+      - type: assistant.event.OkGoogle
+        eventData:
+          query:
+            is: "play plex radio"
+    actions:
+      - type: device.command.ActivateScene
+        devices:
+          - Plex Radio - Master Bedroom
+        activate: true
+
+  # UNVERIFIED on physical hardware: fixed phrase -> user-configured artist preset
+  - starters:
+      - type: assistant.event.OkGoogle
+        eventData:
+          query:
+            is: "play my favorite dj shadow mix"
+    actions:
+      - type: device.command.ActivateScene
+        devices:
+          - DJ Shadow Mix - Master Bedroom
+        activate: true
