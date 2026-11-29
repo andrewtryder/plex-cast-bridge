@@ -23,13 +23,19 @@ from .speaker_registry import (
     speaker_playback_target,
 )
 from .voice_cold_start import (
+    DEFAULT_MEDIA_RECEIVER_APP_ID,
+    CastSession,
+    MEDIA_NAMESPACE,
     PubSubMessageDeduper,
+    _CallbackResult,
+    _fresh_media_response,
     _queue_snapshot,
     inspect_cast_session,
 )
 
 log = logging.getLogger(__name__)
 
+BACKDROP_APP_ID = "E8C28D3C"
 SCENE_ID_PREFIX = "plex-scene:"
 DEFAULT_MAX_SYNCED_SCENES = 25
 POC_SELECTION_TYPES = {"library_shuffle", "preferred_artist"}
@@ -542,6 +548,267 @@ def _resolve_scene_tracks(plex: Any, scene: dict[str, Any]) -> list[Any]:
     raise ValueError("Unsupported selection_type")
 
 
+def _parse_scene_receiver_response(result: _CallbackResult) -> dict[str, Any] | None:
+    response = result.response
+    if not result.success or not response or response.get("type") != "RECEIVER_STATUS":
+        return None
+    status = response.get("status")
+    if not isinstance(status, dict):
+        return None
+    raw_apps = status.get("applications")
+    if raw_apps is None:
+        applications: list[dict[str, Any]] = []
+    elif isinstance(raw_apps, list):
+        applications = raw_apps
+    else:
+        return None
+    if len(applications) > 1 or any(not isinstance(app, dict) for app in applications):
+        return None
+
+    standby = status.get("isStandBy")
+    if standby is not None and not isinstance(standby, bool):
+        return None
+
+    if not applications:
+        return {
+            "app_id": None,
+            "standby": standby,
+            "is_idle_screen": True,
+            "has_media_ns": False,
+        }
+
+    app = applications[0]
+    app_id = app.get("appId")
+    if app_id is not None and not isinstance(app_id, str):
+        return None
+    namespaces = app.get("namespaces") or []
+    ns_names = {
+        ns.get("name")
+        for ns in namespaces
+        if isinstance(ns, dict) and isinstance(ns.get("name"), str)
+    }
+    has_media_ns = MEDIA_NAMESPACE in ns_names
+    is_backdrop_idle = (
+        app_id == BACKDROP_APP_ID
+        and app.get("isIdleScreen") is True
+        and not has_media_ns
+    )
+    return {
+        "app_id": app_id,
+        "standby": standby,
+        "is_idle_screen": is_backdrop_idle,
+        "has_media_ns": has_media_ns,
+    }
+
+
+def _check_single_group_fresh(group_cast: Any, deadline: float) -> str:
+    socket_client = getattr(group_cast, "socket_client", None)
+    if socket_client is None or not getattr(socket_client, "is_connected", False):
+        return "unknown"
+    receiver_ctrl = getattr(socket_client, "receiver_controller", None)
+    if receiver_ctrl is None:
+        return "unknown"
+    recv_result = _CallbackResult(threading.Event())
+    media_result = _CallbackResult(threading.Event())
+    try:
+        receiver_ctrl.update_status(callback_function=recv_result.callback)
+        namespaces = getattr(socket_client, "app_namespaces", ()) or ()
+        check_media = MEDIA_NAMESPACE in namespaces
+        if check_media:
+            group_cast.media_controller.update_status(callback_function=media_result.callback)
+    except Exception:
+        return "unknown"
+
+    recv_result.event.wait(max(0.0, deadline - time.monotonic()))
+    if check_media:
+        media_result.event.wait(max(0.0, deadline - time.monotonic()))
+    if not getattr(socket_client, "is_connected", False):
+        return "unknown"
+
+    parsed = _parse_scene_receiver_response(recv_result)
+    if parsed is None:
+        return "unknown"
+    if parsed["app_id"] is not None and not parsed["is_idle_screen"]:
+        if parsed["app_id"] != DEFAULT_MEDIA_RECEIVER_APP_ID or parsed["standby"] is not True:
+            return "active"
+    if check_media:
+        media = _fresh_media_response(media_result)
+        if media is None:
+            return "unknown"
+        if media["session_id"] is not None or media["player_state"] in {"PLAYING", "PAUSED", "BUFFERING"}:
+            return "active"
+    return "clear"
+
+
+def _check_groups_fresh(group_state: Any, member_uuid: Any, deadline: float) -> str:
+    if group_state is None:
+        return "clear"
+    cached = group_state.classify(member_uuid)
+    if cached in {"active", "clear"}:
+        return cached
+    groups = getattr(group_state, "groups", None)
+    if not isinstance(groups, dict) or not groups:
+        return "unknown"
+    for group_cast in list(groups.values()):
+        status = _check_single_group_fresh(group_cast, deadline)
+        if status != "clear":
+            return status
+    return "clear"
+
+
+def _lock_check_groups(group_state: Any, member_uuid: Any) -> str:
+    if group_state is None:
+        return "clear"
+    cached = group_state.classify(member_uuid)
+    if cached in {"active", "clear"}:
+        return cached
+    groups = getattr(group_state, "groups", None)
+    if not isinstance(groups, dict) or not groups:
+        return "unknown"
+    for group_cast in list(groups.values()):
+        sc = getattr(group_cast, "socket_client", None)
+        if sc is None or not getattr(sc, "is_connected", False):
+            return "unknown"
+        st = getattr(group_cast, "status", None)
+        app_id = getattr(st, "app_id", None)
+        if app_id is not None and app_id not in {BACKDROP_APP_ID, DEFAULT_MEDIA_RECEIVER_APP_ID}:
+            return "active"
+        if app_id == DEFAULT_MEDIA_RECEIVER_APP_ID and getattr(st, "is_stand_by", None) is False:
+            return "active"
+        ms = getattr(getattr(group_cast, "media_controller", None), "status", None)
+        if (
+            getattr(ms, "media_session_id", None) is not None
+            or str(getattr(ms, "player_state", "UNKNOWN")).upper() in {"PLAYING", "PAUSED", "BUFFERING"}
+        ):
+            return "active"
+    return "clear"
+
+
+def inspect_scene_cast_session(speaker, timeout: float = 4.0) -> CastSession:
+    """Inspect Cast status for Voice Scenes, allowing hardware-verified Backdrop idle."""
+    cast = getattr(speaker, "cast", None)
+    socket_client = getattr(cast, "socket_client", None)
+    if cast is None or socket_client is None or not getattr(socket_client, "is_connected", False):
+        return CastSession("disconnected", False)
+
+    deadline = time.monotonic() + max(0.0, timeout)
+    receiver_result = _CallbackResult(threading.Event())
+    try:
+        socket_client.receiver_controller.update_status(callback_function=receiver_result.callback)
+    except Exception as exc:
+        log.info("Voice scene status request failed (%s)", type(exc).__name__)
+        return CastSession("indeterminate", True)
+
+    receiver_result.event.wait(max(0.0, deadline - time.monotonic()))
+    if not getattr(socket_client, "is_connected", False):
+        return CastSession("disconnected", False, receiver_result.event.is_set(), False)
+
+    receiver = _parse_scene_receiver_response(receiver_result)
+    if receiver is None:
+        return CastSession("indeterminate", True, False, False)
+
+    group_state = getattr(speaker, "cast_group_state", None)
+    group_uuid = getattr(cast, "uuid", None)
+    group_status = _check_groups_fresh(group_state, group_uuid, deadline)
+    if group_status != "clear":
+        return CastSession(
+            "other_media_active" if group_status == "active" else "indeterminate",
+            True,
+            True,
+            False,
+            receiver["app_id"],
+            receiver["standby"],
+        )
+
+    queue = _queue_snapshot(speaker)
+    if receiver["is_idle_screen"]:
+        classification = "indeterminate" if queue.has_unresolved_queue_state else "idle"
+        return CastSession(
+            classification=classification,
+            connected=True,
+            receiver_status_received=True,
+            media_status_received=False,
+            receiver_app_id=receiver["app_id"],
+            receiver_is_standby=receiver["standby"],
+            queue_generation=queue.generation,
+        )
+
+    namespaces = getattr(socket_client, "app_namespaces", ()) or ()
+    media_controller = cast.media_controller
+    if getattr(media_controller, "namespace", MEDIA_NAMESPACE) not in namespaces:
+        classification = (
+            "other_app_active"
+            if receiver["app_id"] and receiver["standby"] is False
+            else "indeterminate"
+        )
+        return CastSession(
+            classification=classification,
+            connected=True,
+            receiver_status_received=True,
+            media_status_received=False,
+            receiver_app_id=receiver["app_id"],
+            receiver_is_standby=receiver["standby"],
+            queue_generation=queue.generation,
+        )
+
+    media_result = _CallbackResult(threading.Event())
+    try:
+        media_controller.update_status(callback_function=media_result.callback)
+    except Exception:
+        return CastSession("indeterminate", True, True, False)
+
+    media_result.event.wait(max(0.0, deadline - time.monotonic()))
+    if not getattr(socket_client, "is_connected", False):
+        return CastSession("disconnected", False, True, media_result.event.is_set())
+
+    media = _fresh_media_response(media_result)
+    if media is None:
+        return CastSession("indeterminate", True, True, False)
+
+    if group_state is not None:
+        # Delegate ownership/classification when media status is present.
+        session_id = media["session_id"]
+        player_state = media["player_state"]
+        owns_media = bool(
+            session_id is not None
+            and queue.current
+            and queue.pending_load_generation is None
+            and queue.active_media_session_id is not None
+            and str(queue.active_media_session_id) == str(session_id)
+            and queue.expected_content_id
+            and media["content_id"] == queue.expected_content_id
+        )
+        if session_id is not None:
+            if player_state == "PAUSED":
+                classification = "plex_paused" if owns_media else "other_media_paused"
+            elif player_state in {"PLAYING", "BUFFERING"}:
+                classification = "plex_active" if owns_media else "other_media_active"
+            else:
+                classification = "indeterminate"
+        elif queue.has_unresolved_queue_state:
+            classification = "indeterminate"
+        elif receiver["app_id"] and receiver["app_id"] != DEFAULT_MEDIA_RECEIVER_APP_ID:
+            classification = "other_app_active" if receiver["standby"] is False else "indeterminate"
+        elif receiver["app_id"] == DEFAULT_MEDIA_RECEIVER_APP_ID and receiver["standby"] is True:
+            classification = "idle"
+        else:
+            classification = "indeterminate"
+        return CastSession(
+            classification=classification,
+            connected=True,
+            receiver_status_received=True,
+            media_status_received=True,
+            receiver_app_id=receiver["app_id"],
+            receiver_is_standby=receiver["standby"],
+            media_session_id=session_id,
+            player_state=player_state,
+            media_content_id=media["content_id"],
+            queue_generation=queue.generation,
+        )
+
+    return inspect_cast_session(speaker, timeout=max(0.1, deadline - time.monotonic()))
+
+
 class VoiceSceneExecutor:
     """Resolves Voice Scene activations locally with idle-only, group, and dedupe guards."""
 
@@ -552,7 +819,7 @@ class VoiceSceneExecutor:
         plex_provider: Callable[[], Any],
         registry: VoiceSceneRegistry | None = None,
         speakers_provider: Callable[[], list[dict[str, Any]]] | None = None,
-        inspector=inspect_cast_session,
+        inspector=inspect_scene_cast_session,
         message_deduper: PubSubMessageDeduper | None = None,
         duplicate_window: float = 20.0,
         force_dry_run: bool = False,
@@ -717,14 +984,20 @@ class VoiceSceneExecutor:
                 ):
                     return {"status": "cast_state_changed", "scene_id": scene_id, "device_id": device_id}
                 receiver_status = getattr(speaker.cast, "status", None)
+                if getattr(receiver_status, "app_id", None) != state.receiver_app_id:
+                    return {"status": "cast_state_changed", "scene_id": scene_id, "device_id": device_id}
                 if (
-                    getattr(receiver_status, "app_id", None) != state.receiver_app_id
-                    or getattr(receiver_status, "is_stand_by", None) != state.receiver_is_standby
+                    state.receiver_is_standby is not None
+                    and getattr(receiver_status, "is_stand_by", None) is not None
+                    and getattr(receiver_status, "is_stand_by", None) != state.receiver_is_standby
                 ):
                     return {"status": "cast_state_changed", "scene_id": scene_id, "device_id": device_id}
                 group_state = getattr(speaker, "cast_group_state", None)
                 if group_state is not None:
-                    group_classification = group_state.classify(getattr(speaker.cast, "uuid", None))
+                    group_classification = _lock_check_groups(
+                        group_state,
+                        getattr(speaker.cast, "uuid", None),
+                    )
                     if group_classification != "clear":
                         return {
                             "status": f"group_{group_classification}",

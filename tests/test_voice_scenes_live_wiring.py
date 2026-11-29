@@ -21,7 +21,12 @@ from plex_cast_bridge.pubsub_worker import PubSubWorker
 from plex_cast_bridge.scene_routes import router as scene_router
 from plex_cast_bridge.startup_lifecycle import build_pubsub_dispatch
 from plex_cast_bridge.voice_cold_start import MEDIA_NAMESPACE
-from plex_cast_bridge.voice_scenes import VoiceSceneRegistry
+from plex_cast_bridge.voice_scenes import (
+    BACKDROP_APP_ID,
+    VoiceSceneExecutor,
+    VoiceSceneRegistry,
+    inspect_scene_cast_session,
+)
 
 
 def _speakers() -> list[dict]:
@@ -426,3 +431,150 @@ def test_scene_routes_crud_test_and_sync_suppression(monkeypatch, tmp_path):
 
     # Verify clean shutdown
     time.sleep(0.01)
+
+
+def _backdrop_speaker(
+    *,
+    app_id: str | None = BACKDROP_APP_ID,
+    is_idle_screen: bool = True,
+    has_media_ns: bool = False,
+    group_state=None,
+):
+    namespaces = [{"name": "urn:x-cast:com.google.cast.sse"}]
+    if has_media_ns:
+        namespaces.append({"name": MEDIA_NAMESPACE})
+    apps = (
+        []
+        if app_id is None
+        else [{"appId": app_id, "isIdleScreen": is_idle_screen, "namespaces": namespaces}]
+    )
+    recv_resp = {"type": "RECEIVER_STATUS", "status": {"applications": apps}}
+    return SimpleNamespace(
+        lock=threading.RLock(),
+        generation=0,
+        current=None,
+        queue=deque(),
+        pending_load_generation=None,
+        expected_content_id=None,
+        active_media_session_id=None,
+        armed=False,
+        replacements=[],
+        cast_group_state=group_state,
+        cast=SimpleNamespace(
+            uuid="11111111-0000-0000-0000-000000000001",
+            socket_client=SimpleNamespace(
+                is_connected=True,
+                app_namespaces=[MEDIA_NAMESPACE] if has_media_ns else [],
+                receiver_controller=SimpleNamespace(
+                    update_status=lambda callback_function: callback_function(True, recv_resp)
+                ),
+            ),
+            status=SimpleNamespace(app_id=app_id, is_stand_by=None),
+            media_controller=SimpleNamespace(
+                namespace=MEDIA_NAMESPACE,
+                status=SimpleNamespace(media_session_id=None, player_state="UNKNOWN"),
+                update_status=lambda callback_function: callback_function(
+                    True, {"type": "MEDIA_STATUS", "status": []}
+                ),
+            ),
+        ),
+    )
+
+
+def _fake_group_cast(*, connected: bool = True, apps=None, receiver_ok: bool = True):
+    resp = {"type": "RECEIVER_STATUS", "status": {} if apps is None else {"applications": apps}}
+    app_id = apps[0]["appId"] if apps else None
+    return SimpleNamespace(
+        socket_client=SimpleNamespace(
+            is_connected=connected,
+            app_namespaces=[],
+            receiver_controller=SimpleNamespace(
+                update_status=lambda callback_function: callback_function(receiver_ok, resp if receiver_ok else None)
+            ),
+        ),
+        status=SimpleNamespace(app_id=app_id, is_stand_by=None),
+        media_controller=SimpleNamespace(
+            namespace=MEDIA_NAMESPACE,
+            status=SimpleNamespace(media_session_id=None, player_state="UNKNOWN"),
+        ),
+    )
+
+
+def test_scene_inspector_accepts_backdrop_idle_and_idle_group_and_blocks_active_apps(monkeypatch, tmp_path):
+    # 1. Nest Hub Backdrop (E8C28D3C, isIdleScreen=True, no media ns) + idle Home group -> idle
+    idle_group_state = SimpleNamespace(
+        classify=lambda _u: "unknown",
+        groups={"home": _fake_group_cast(connected=True, apps=None)},
+    )
+    hub = _backdrop_speaker(group_state=idle_group_state)
+    assert inspect_scene_cast_session(hub).classification == "idle"
+
+    # 2. Empty applications list -> idle
+    assert inspect_scene_cast_session(_backdrop_speaker(app_id=None)).classification == "idle"
+
+    # 3. Backdrop with isIdleScreen=False -> never idle
+    assert (
+        inspect_scene_cast_session(_backdrop_speaker(is_idle_screen=False)).classification
+        == "indeterminate"
+    )
+
+    # 4. Active third-party app (Spotify / Netflix) -> blocked
+    spotify_hub = _backdrop_speaker(app_id="CC32E753", is_idle_screen=False)
+    assert inspect_scene_cast_session(spotify_hub).classification == "indeterminate"
+
+    # 5. Active Home Cast Group -> blocked as other_media_active
+    active_group_state = SimpleNamespace(
+        classify=lambda _u: "unknown",
+        groups={"home": _fake_group_cast(connected=True, apps=[{"appId": "Spotify", "isIdleScreen": False}])},
+    )
+    assert (
+        inspect_scene_cast_session(_backdrop_speaker(group_state=active_group_state)).classification
+        == "other_media_active"
+    )
+
+    # 6. Disconnected / failed Home Cast Group -> fail closed as indeterminate
+    disconnected_group = SimpleNamespace(
+        classify=lambda _u: "unknown",
+        groups={"home": _fake_group_cast(connected=False)},
+    )
+    assert (
+        inspect_scene_cast_session(_backdrop_speaker(group_state=disconnected_group)).classification
+        == "indeterminate"
+    )
+
+    # 7. End-to-end VoiceSceneExecutor with Backdrop + idle Home group -> dry_run_ready and initiated
+    monkeypatch.setattr(catalog_store, "DATA_DIR", tmp_path)
+    (tmp_path / "catalog.json").write_text(json.dumps({"speakers": _speakers()}), encoding="utf-8")
+    registry = VoiceSceneRegistry()
+    scene = registry.create_scene(
+        name="Plex Radio",
+        destination_device_id="plex-jukebox:cast-11111111",
+        selection_type="library_shuffle",
+        speakers=_speakers(),
+        dry_run=True,
+    )
+    replacements = []
+    hub.replace = lambda tracks, repeat=False: replacements.append((list(tracks), repeat))
+    fake_plex = SimpleNamespace(
+        library=SimpleNamespace(search=lambda **_kw: ["t1", "t2"]), artists=[]
+    )
+    executor = VoiceSceneExecutor(
+        registry=registry,
+        speakers_provider=_speakers,
+        cast=SimpleNamespace(get_device=lambda _id: hub),
+        plex_provider=lambda: fake_plex,
+    )
+    dry_res = executor.execute_pubsub_message(
+        {"action": "activate_scene", "scene_id": scene["scene_id"], "device_id": "plex-jukebox:cast-11111111"},
+        message_id="msg-bd-dry",
+    )
+    assert dry_res["status"] == "dry_run_ready"
+    assert replacements == []
+
+    registry.update_scene(scene["scene_id"], speakers=_speakers(), dry_run=False)
+    live_res = executor.execute_pubsub_message(
+        {"action": "activate_scene", "scene_id": scene["scene_id"], "device_id": "plex-jukebox:cast-11111111"},
+        message_id="msg-bd-live",
+    )
+    assert live_res["status"] == "initiated"
+    assert len(replacements) == 1
