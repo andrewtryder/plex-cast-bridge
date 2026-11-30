@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.8.0](https://github.com/andrewtryder/plex-cast-bridge/compare/v0.7.0...v0.8.0) (2026-11-30)
+
+
+### Features
+
+* **exp:** add Google Home Voice Scenes POC and offline tests ([a5a5263](https://github.com/andrewtryder/plex-cast-bridge/commit/a5a5263b184e3879ad61fbca5ab235682460e234))
+* **exp:** recognize Backdrop idle screen and fresh group state for Voice Scenes ([15aea69](https://github.com/andrewtryder/plex-cast-bridge/commit/15aea6906b8ff801a9245c9afaa5abb98e1626ab))
+* **exp:** wire Voice Scenes into Cloud Run gateway and local bridge ([0ce6748](https://github.com/andrewtryder/plex-cast-bridge/commit/0ce6748f5aac217e2801d2fedd1f26d475f8b865))
+* **ui:** dashboard UX polish and library browse ([33f8200](https://github.com/andrewtryder/plex-cast-bridge/commit/33f8200af3b8f77d34c47233ebce74454261a015))
+* **ui:** dashboard UX polish and library browse ([#93](https://github.com/andrewtryder/plex-cast-bridge/issues/93)) ([33f8200](https://github.com/andrewtryder/plex-cast-bridge/commit/33f8200af3b8f77d34c47233ebce74454261a015))
+* **ui:** polish dashboard UX, library browse, and responsive a11y tests ([943ef53](https://github.com/andrewtryder/plex-cast-bridge/commit/943ef53066b2e3967a136a8f1b1776504b5d4402))
+* **voice:** production Voice Scenes dashboard and census safety ([fb2ab7d](https://github.com/andrewtryder/plex-cast-bridge/commit/fb2ab7dca6e12f9725e382593a8ea185d6652835))
+* **voice:** Voice Scenes production candidate ([b1f7fd7](https://github.com/andrewtryder/plex-cast-bridge/commit/b1f7fd73cc40125fc3e1d9adbfd3c52ac62f3057))
+* **voice:** Voice Scenes production candidate ([#92](https://github.com/andrewtryder/plex-cast-bridge/issues/92)) ([b1f7fd7](https://github.com/andrewtryder/plex-cast-bridge/commit/b1f7fd73cc40125fc3e1d9adbfd3c52ac62f3057))
+
+
+### Bug Fixes
+
+* **tests:** mock listed Chromecast discovery in identity routing cases ([5f49446](https://github.com/andrewtryder/plex-cast-bridge/commit/5f4944640cfb3a44ba41adb7032f88a5e6766dee))
+* **ui:** scope player controls per speaker and guard library play ([9588fd4](https://github.com/andrewtryder/plex-cast-bridge/commit/9588fd4181d549885d48d8189ef2d9fa48b36753))
+* **voice:** refresh Cast Group census with bounded mDNS evidence ([23edf9a](https://github.com/andrewtryder/plex-cast-bridge/commit/23edf9abe5f40864c0ce4f1a10ee1e774f73a0dc))
+
+
+### Documentation
+
+* **exp:** record live Voice Scenes hardware trial results and replacement toggle ([6c03ade](https://github.com/andrewtryder/plex-cast-bridge/commit/6c03adeef30f16ae6ffa124826644e8fd62d6afa))
+* **research:** add native Nest voice discovery research ([76c5ac9](https://github.com/andrewtryder/plex-cast-bridge/commit/76c5ac9dbef1c85cf5e4e6e27bc302206cf43127))
+
 ## [0.7.0](https://github.com/andrewtryder/plex-cast-bridge/compare/v0.6.1...v0.7.0) (2026-11-28)
 
 
