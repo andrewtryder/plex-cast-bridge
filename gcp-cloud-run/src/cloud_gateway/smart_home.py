@@ -11,6 +11,8 @@ from .pubsub_service import PubSubService
 log = logging.getLogger(__name__)
 
 DEVICE_ID = "plex-jukebox"
+SCENE_ID_PREFIX = "plex-scene:"
+DEFAULT_MAX_SYNCED_SCENES = 25
 
 
 class UnsupportedCommandError(ValueError):
@@ -437,6 +439,289 @@ def _resolve_catalog(settings: Settings, catalog_store: Any | None) -> dict[str,
         return fallback
 
 
+def _scene_records_index(
+    catalog_data: dict[str, Any],
+) -> tuple[dict[str, dict[str, Any]], set[str]]:
+    raw = catalog_data.get("voice_scenes") or []
+    by_id: dict[str, dict[str, Any]] = {}
+    duplicates: set[str] = set()
+    if not isinstance(raw, list):
+        return by_id, duplicates
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        sid = str(item.get("id") or "").strip()
+        if not sid:
+            continue
+        if sid in by_id:
+            duplicates.add(sid)
+        else:
+            by_id[sid] = item
+    return by_id, duplicates
+
+
+def _resolve_scene_destination(
+    catalog_data: dict[str, Any],
+    scene: dict[str, Any],
+    default_speaker: str,
+) -> tuple[str | None, str | None]:
+    dest_id = str(scene.get("destination_device_id") or "").strip()
+    if not dest_id:
+        return None, "deviceNotFound"
+    target, route_error = resolve_execute_speaker(catalog_data, dest_id, default_speaker)
+    if route_error:
+        return None, route_error
+    if not target:
+        return None, "deviceNotFound"
+    return target, None
+
+
+def build_scene_sync_devices(
+    catalog_data: dict[str, Any],
+    *,
+    max_synced_scenes: int = DEFAULT_MAX_SYNCED_SCENES,
+) -> list[dict[str, Any]]:
+    """Build Google Home SYNC payloads for valid, sanitized, exposed SCENE devices."""
+    by_id, duplicates = _scene_records_index(catalog_data)
+    devices: list[dict[str, Any]] = []
+    for sid, scene in by_id.items():
+        if len(devices) >= max_synced_scenes:
+            break
+        if sid in duplicates or not sid.startswith(SCENE_ID_PREFIX):
+            continue
+        if scene.get("deleted") or not scene.get("google_home_visible", False):
+            continue
+        name = " ".join(str(scene.get("name") or "").split())
+        if not name:
+            continue
+        dest_id = str(scene.get("destination_device_id") or "").strip()
+        spk = find_speaker_record(catalog_data, dest_id)
+        if spk is None or spk.get("removed") or not _speaker_is_exposed(spk):
+            continue
+
+        raw_nicks = scene.get("nicknames") if isinstance(scene.get("nicknames"), list) else [name]
+        nicknames = [n.strip() for n in raw_nicks if isinstance(n, str) and n.strip()]
+        if name not in nicknames:
+            nicknames = [name, *nicknames]
+
+        device: dict[str, Any] = {
+            "id": sid,
+            "type": "action.devices.types.SCENE",
+            "traits": ["action.devices.traits.Scene"],
+            "name": {
+                "name": name,
+                "nicknames": nicknames,
+                "defaultNames": [name],
+            },
+            "willReportState": False,
+            "attributes": {
+                "sceneReversible": False,
+            },
+            "deviceInfo": {
+                "manufacturer": "Plex Cast Bridge",
+                "model": "Plex Cast Bridge Voice Scene",
+                "hwVersion": "1.0",
+                "swVersion": "2.0",
+            },
+        }
+        room_hint = (scene.get("room_hint") or spk.get("room_hint") or spk.get("roomHint") or "").strip()
+        if room_hint:
+            device["roomHint"] = room_hint
+        devices.append(device)
+    return devices
+
+
+def _query_scene_state(
+    catalog_data: dict[str, Any],
+    scene_id: str,
+    by_id: dict[str, dict[str, Any]],
+    duplicates: set[str],
+) -> dict[str, Any]:
+    if scene_id in duplicates:
+        return {"status": "ERROR", "errorCode": "deviceNotFound"}
+    scene = by_id.get(scene_id)
+    if scene is None or scene.get("deleted") or not scene.get("google_home_visible", False):
+        return {"status": "ERROR", "errorCode": "deviceNotFound"}
+    dest_id = str(scene.get("destination_device_id") or "").strip()
+    spk = find_speaker_record(catalog_data, dest_id)
+    if spk is None or spk.get("removed") or not _speaker_is_exposed(spk):
+        return {"status": "ERROR", "errorCode": "deviceNotFound"}
+    speaker_online = (spk.get("availability") or "online") != "offline"
+    online = bool(scene.get("enabled", True) and spk.get("enabled", True) and speaker_online)
+    return {"online": online, "status": "SUCCESS"}
+
+
+def _validate_scene_executions(executions: Any) -> str | None:
+    if not isinstance(executions, list) or not executions:
+        return "hardError"
+    for exec_item in executions:
+        if not isinstance(exec_item, dict):
+            return "hardError"
+        cmd_name = exec_item.get("command")
+        params = exec_item.get("params", {})
+        if not isinstance(cmd_name, str) or not isinstance(params, dict):
+            return "hardError"
+        if cmd_name.lower().strip() != "action.devices.commands.activatescene":
+            return "notSupported"
+        deactivate = params.get("deactivate")
+        if type(deactivate) is not bool:
+            return "hardError"
+        if deactivate is True:
+            return "functionNotSupported"
+    return None
+
+
+def _build_speaker_query_states(catalog_data: dict[str, Any], requested_ids: list[str]) -> dict[str, Any]:
+    device_states: dict[str, Any] = {}
+    for dev_id in requested_ids:
+        spk = find_speaker_record(catalog_data, dev_id)
+        if spk is None or not _speaker_is_exposed(spk):
+            device_states[dev_id] = {"status": "ERROR", "errorCode": "deviceNotFound"}
+            continue
+        online = (spk.get("availability") or "online") != "offline"
+        # MediaState supportPlaybackState is false — do not invent playbackState.
+        device_states[dev_id] = {"online": online, "status": "SUCCESS"}
+    return device_states
+
+
+async def _execute_scene_devices(
+    scene_ids: list[str],
+    executions: Any,
+    catalog_data: dict[str, Any],
+    by_id: dict[str, dict[str, Any]],
+    duplicates: set[str],
+    default_speaker: str,
+    pubsub_service: PubSubService,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    success_ids: list[str] = []
+    errors: list[dict[str, Any]] = []
+    for sid in scene_ids:
+        if sid in duplicates:
+            errors.append({"ids": [sid], "status": "ERROR", "errorCode": "deviceNotFound"})
+            continue
+        scene = by_id.get(sid)
+        if scene is None or scene.get("deleted") or not scene.get("google_home_visible", False):
+            errors.append({"ids": [sid], "status": "ERROR", "errorCode": "deviceNotFound"})
+            continue
+        target_speaker, route_error = _resolve_scene_destination(catalog_data, scene, default_speaker)
+        if route_error == "deviceNotFound":
+            errors.append({"ids": [sid], "status": "ERROR", "errorCode": "deviceNotFound"})
+            continue
+        if not scene.get("enabled", True):
+            errors.append({"ids": [sid], "status": "ERROR", "errorCode": "deviceTurnedOff"})
+            continue
+        if route_error or not target_speaker:
+            errors.append({"ids": [sid], "status": "ERROR", "errorCode": route_error or "deviceNotFound"})
+            continue
+        exec_error = _validate_scene_executions(executions)
+        if exec_error is not None:
+            errors.append({"ids": [sid], "status": "ERROR", "errorCode": exec_error})
+            continue
+        dest_id = str(scene["destination_device_id"]).strip()
+        dev_success = True
+        for _exec_item in executions:
+            pubsub_payload = {
+                "action": "activate_scene",
+                "scene_id": sid,
+                "device_id": dest_id,
+                "speaker": target_speaker,
+            }
+            log.info("Publishing activate_scene for scene '%s' to device '%s'", sid, dest_id)
+            try:
+                await pubsub_service.publish(pubsub_payload)
+            except Exception as exc:
+                log.error("Failed to publish activate_scene (error_type=%s)", type(exc).__name__)
+                dev_success = False
+                break
+        if dev_success:
+            if sid not in success_ids:
+                success_ids.append(sid)
+        else:
+            errors.append({"ids": [sid], "status": "ERROR", "errorCode": "transientError"})
+    return success_ids, errors
+
+
+async def _execute_speaker_devices(
+    speaker_ids: list[str],
+    executions: Any,
+    catalog_data: dict[str, Any],
+    default_speaker: str,
+    pubsub_service: PubSubService,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    catalog_inputs = catalog_data.get("inputs", [])
+    success_ids: list[str] = []
+    error_commands: list[dict[str, Any]] = []
+    exec_items = executions if isinstance(executions, list) else []
+    for dev_id in speaker_ids:
+        target_speaker, route_error = resolve_execute_speaker(catalog_data, dev_id, default_speaker)
+        if route_error or not target_speaker:
+            error_commands.append({"ids": [dev_id], "status": "ERROR", "errorCode": route_error or "deviceNotFound"})
+            continue
+        parsed_payloads: list[dict[str, Any]] = []
+        unsupported_command: str | None = None
+        invalid_parameters: InvalidCommandParameters | None = None
+        for exec_item in exec_items:
+            if not isinstance(exec_item, dict):
+                invalid_parameters = InvalidCommandParameters("<malformed>")
+                break
+            cmd_name = exec_item.get("command", "")
+            params = exec_item.get("params", {})
+            if not isinstance(cmd_name, str):
+                invalid_parameters = InvalidCommandParameters("<malformed>")
+                break
+            if not isinstance(params, dict):
+                invalid_parameters = InvalidCommandParameters(str(cmd_name))
+                break
+            try:
+                parsed_payloads.append(
+                    parse_execute_command(cmd_name, params, target_speaker, catalog_inputs)
+                )
+            except UnsupportedCommandError:
+                unsupported_command = cmd_name
+                break
+            except InvalidCommandParameters as exc:
+                invalid_parameters = exc
+                break
+        if unsupported_command is not None:
+            log.warning(
+                "Rejecting unsupported Smart Home command '%s' for device '%s' (no commands published for this device)",
+                unsupported_command,
+                dev_id,
+            )
+            error_commands.append({"ids": [dev_id], "status": "ERROR", "errorCode": "notSupported"})
+            continue
+        if invalid_parameters is not None:
+            log.warning(
+                "Rejecting Google Smart Home command with invalid parameters '%s' for device '%s'",
+                invalid_parameters.command,
+                dev_id,
+            )
+            error_commands.append({"ids": [dev_id], "status": "ERROR", "errorCode": invalid_parameters.error_code})
+            continue
+        for pubsub_payload in parsed_payloads:
+            pubsub_payload["speaker"] = target_speaker
+            pubsub_payload["device_id"] = dev_id
+        dev_success = True
+        for pubsub_payload in parsed_payloads:
+            log.info(
+                "Publishing execute command for device '%s' (action=%s)",
+                dev_id,
+                pubsub_payload.get("action", "unknown"),
+            )
+            try:
+                await pubsub_service.publish(pubsub_payload)
+            except Exception as exc:
+                log.error("Failed to publish execution to Pub/Sub (error_type=%s)", type(exc).__name__)
+                dev_success = False
+                break
+        if dev_success:
+            if dev_id not in success_ids:
+                success_ids.append(dev_id)
+        else:
+            error_commands.append({"ids": [dev_id], "status": "ERROR", "errorCode": "transientError"})
+    return success_ids, error_commands
+
+
 async def handle_smart_home_request(
     body: dict[str, Any],
     settings: Settings,
@@ -455,6 +740,7 @@ async def handle_smart_home_request(
     if intent == "action.devices.SYNC":
         catalog_data = _resolve_catalog(settings, catalog_store)
         devices = build_sync_devices(catalog_data, default_speaker=settings.default_speaker_name)
+        devices.extend(build_scene_sync_devices(catalog_data))
         return {
             "requestId": request_id,
             "payload": {
@@ -465,173 +751,67 @@ async def handle_smart_home_request(
 
     elif intent == "action.devices.QUERY":
         catalog_data = _resolve_catalog(settings, catalog_store)
+        by_id, duplicates = _scene_records_index(catalog_data)
         query_devices = inputs[0].get("payload", {}).get("devices", [])
-        requested_ids = [d.get("id") for d in query_devices if d.get("id")]
-        if not requested_ids:
-            requested_ids = [_device_id(s) for s in (catalog_data.get("speakers") or []) if _speaker_is_exposed(s)]
-
+        requested_ids = [d.get("id") for d in query_devices if isinstance(d, dict) and d.get("id")]
         device_states: dict[str, Any] = {}
-        for dev_id in requested_ids:
-            spk = find_speaker_record(catalog_data, dev_id)
-            if spk is None or not _speaker_is_exposed(spk):
-                device_states[dev_id] = {
-                    "status": "ERROR",
-                    "errorCode": "deviceNotFound",
-                }
-                continue
-            online = (spk.get("availability") or "online") != "offline"
-            # MediaState supportPlaybackState is false — do not invent playbackState.
-            device_states[dev_id] = {
-                "online": online,
-                "status": "SUCCESS",
-            }
-        return {
-            "requestId": request_id,
-            "payload": {
-                "devices": device_states,
-            },
-        }
+        if not requested_ids:
+            speaker_ids = [_device_id(s) for s in (catalog_data.get("speakers") or []) if _speaker_is_exposed(s)]
+            device_states.update(_build_speaker_query_states(catalog_data, speaker_ids))
+            for dev in build_scene_sync_devices(catalog_data):
+                device_states[dev["id"]] = _query_scene_state(catalog_data, dev["id"], by_id, duplicates)
+        else:
+            speaker_ids = [dev_id for dev_id in requested_ids if not str(dev_id).startswith(SCENE_ID_PREFIX)]
+            scene_ids = [dev_id for dev_id in requested_ids if str(dev_id).startswith(SCENE_ID_PREFIX)]
+            if speaker_ids:
+                device_states.update(_build_speaker_query_states(catalog_data, speaker_ids))
+            for sid in scene_ids:
+                device_states[sid] = _query_scene_state(catalog_data, sid, by_id, duplicates)
+        return {"requestId": request_id, "payload": {"devices": device_states}}
 
     elif intent == "action.devices.EXECUTE":
         catalog_data = _resolve_catalog(settings, catalog_store)
-        catalog_inputs = catalog_data.get("inputs", [])
-
+        by_id, duplicates = _scene_records_index(catalog_data)
         commands_input = inputs[0].get("payload", {}).get("commands", [])
         success_ids: list[str] = []
         error_commands: list[dict[str, Any]] = []
 
         for cmd_entry in commands_input:
+            if not isinstance(cmd_entry, dict):
+                error_commands.append({"ids": [], "status": "ERROR", "errorCode": "hardError"})
+                continue
             devices = cmd_entry.get("devices", [])
             executions = cmd_entry.get("execution", [])
-
-            target_dev_ids = [d.get("id") for d in devices if d.get("id")]
+            target_dev_ids = [d.get("id") for d in devices if isinstance(d, dict) and d.get("id")]
             if not target_dev_ids:
-                error_commands.append({
-                    "ids": [],
-                    "status": "ERROR",
-                    "errorCode": "deviceNotFound",
-                })
+                error_commands.append({"ids": [], "status": "ERROR", "errorCode": "deviceNotFound"})
                 continue
-
-            for dev_id in target_dev_ids:
-                target_speaker, route_error = resolve_execute_speaker(
-                    catalog_data,
-                    dev_id,
-                    settings.default_speaker_name,
+            speaker_ids = [dev_id for dev_id in target_dev_ids if not str(dev_id).startswith(SCENE_ID_PREFIX)]
+            scene_ids = [str(dev_id) for dev_id in target_dev_ids if str(dev_id).startswith(SCENE_ID_PREFIX)]
+            if speaker_ids:
+                ok_spk, err_spk = await _execute_speaker_devices(
+                    speaker_ids, executions, catalog_data, settings.default_speaker_name, pubsub_service
                 )
-                if route_error or not target_speaker:
-                    error_commands.append({
-                        "ids": [dev_id],
-                        "status": "ERROR",
-                        "errorCode": route_error or "deviceNotFound",
-                    })
-                    continue
-
-                parsed_payloads: list[dict[str, Any]] = []
-                unsupported_command: str | None = None
-                invalid_parameters: InvalidCommandParameters | None = None
-                for exec_item in executions:
-                    if not isinstance(exec_item, dict):
-                        invalid_parameters = InvalidCommandParameters("<malformed>")
-                        break
-                    cmd_name = exec_item.get("command", "")
-                    params = exec_item.get("params", {})
-                    if not isinstance(cmd_name, str):
-                        invalid_parameters = InvalidCommandParameters("<malformed>")
-                        break
-                    if not isinstance(params, dict):
-                        invalid_parameters = InvalidCommandParameters(str(cmd_name))
-                        break
-                    try:
-                        parsed_payloads.append(
-                            parse_execute_command(
-                                cmd_name,
-                                params,
-                                target_speaker,
-                                catalog_inputs,
-                            )
-                        )
-                    except UnsupportedCommandError:
-                        unsupported_command = cmd_name
-                        break
-                    except InvalidCommandParameters as exc:
-                        invalid_parameters = exc
-                        break
-
-                if unsupported_command is not None:
-                    log.warning(
-                        "Rejecting unsupported Smart Home command '%s' for device '%s' "
-                        "(no commands published for this device)",
-                        unsupported_command,
-                        dev_id,
-                    )
-                    error_commands.append({
-                        "ids": [dev_id],
-                        "status": "ERROR",
-                        "errorCode": "notSupported",
-                    })
-                    continue
-
-                if invalid_parameters is not None:
-                    log.warning(
-                        "Rejecting Google Smart Home command with invalid parameters '%s' for device '%s'",
-                        invalid_parameters.command,
-                        dev_id,
-                    )
-                    error_commands.append({
-                        "ids": [dev_id],
-                        "status": "ERROR",
-                        "errorCode": invalid_parameters.error_code,
-                    })
-                    continue
-
-                # Force routing to the mapped Cast destination (never a silent default).
-                for pubsub_payload in parsed_payloads:
-                    pubsub_payload["speaker"] = target_speaker
-                    pubsub_payload["device_id"] = dev_id
-
-                dev_success = True
-                error_code = "transientError"
-                for pubsub_payload in parsed_payloads:
-                    log.info(
-                        "Publishing execute command for device '%s' (action=%s)",
-                        dev_id,
-                        pubsub_payload.get("action", "unknown"),
-                    )
-                    try:
-                        await pubsub_service.publish(pubsub_payload)
-                    except Exception as exc:
-                        log.error("Failed to publish execution to Pub/Sub (error_type=%s)", type(exc).__name__)
-                        dev_success = False
-                        error_code = "transientError"
-                        break
-
-                if dev_success:
+                for dev_id in ok_spk:
                     if dev_id not in success_ids:
                         success_ids.append(dev_id)
-                else:
-                    error_commands.append({
-                        "ids": [dev_id],
-                        "status": "ERROR",
-                        "errorCode": error_code,
-                    })
+                error_commands.extend(err_spk)
+            if scene_ids:
+                ok_scn, err_scn = await _execute_scene_devices(
+                    scene_ids, executions, catalog_data, by_id, duplicates, settings.default_speaker_name, pubsub_service
+                )
+                for sid in ok_scn:
+                    if sid not in success_ids:
+                        success_ids.append(sid)
+                error_commands.extend(err_scn)
 
         response_commands = []
         if success_ids:
-            response_commands.append({
-                "ids": success_ids,
-                "status": "SUCCESS",
-            })
+            response_commands.append({"ids": success_ids, "status": "SUCCESS"})
         response_commands.extend(error_commands)
         if not response_commands:
             response_commands = [{"ids": [], "status": "ERROR", "errorCode": "deviceNotFound"}]
-
-        return {
-            "requestId": request_id,
-            "payload": {
-                "commands": response_commands,
-            },
-        }
+        return {"requestId": request_id, "payload": {"commands": response_commands}}
 
     elif intent == "action.devices.DISCONNECT":
         # Google sends DISCONNECT when the user unlinks the integration.

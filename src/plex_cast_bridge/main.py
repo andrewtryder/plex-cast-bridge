@@ -26,6 +26,7 @@ from .playback_service import play, transport
 from .plex_auth import PlexAuthService, init_plex_service
 from .google_home_routes import router as google_home_router
 from .plex_routes import router as plex_router
+from .scene_routes import router as scene_router
 from .plex_service import PlexService
 from .pubsub_worker import PubSubWorker
 from .routes import router
@@ -170,6 +171,8 @@ async def lifespan(app: FastAPI):
             discovered = await run_in_threadpool(app.state.cast.discover)
             await run_in_threadpool(_persist_discovered_speakers_to_catalog, discovered, app.state.cast)
             log.info("Startup LAN scan discovered %d Cast targets", len(discovered))
+            await asyncio.sleep(3)
+            await run_in_threadpool(app.state.cast.discover)
         except Exception as exc:
             log.warning("Initial speaker discovery warning: %s", exc)
 
@@ -250,6 +253,7 @@ app.include_router(music_index_router)
 app.include_router(mix_router)
 app.include_router(plex_router)
 app.include_router(google_home_router)
+app.include_router(scene_router)
 
 # Re-export symbols historically imported from plex_cast_bridge.main
 __all__ = [

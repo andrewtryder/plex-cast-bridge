@@ -197,7 +197,8 @@ class CastManager:
         self.last_discovered: list[dict] = []
         self.catalog_path = Path(catalog_path) if catalog_path else None
         self._discovery_lock = threading.Lock()
-        self.cast_group_state = CastGroupState()
+        self.cast_group_state = CastGroupState(census_refresh=self.refresh_group_census)
+        self.cast_group_state._ensure_refresh_thread()
 
     @staticmethod
     def _normalized_uuid(value: object) -> str | None:
@@ -395,12 +396,130 @@ class CastManager:
         finally:
             self._discovery_lock.release()
 
+    def refresh_group_census(self) -> None:
+        """Run a bounded mDNS scan to refresh Cast Group census evidence."""
+        if not self._discovery_lock.acquire(blocking=False):
+            log.debug("Skipping group census refresh; speaker discovery in progress")
+            return
+        try:
+            group_casts, scan_complete, inventory_uuids = self._bounded_cast_group_census()
+            self.cast_group_state.reconcile(
+                group_casts,
+                complete=scan_complete,
+                inventory_uuids=inventory_uuids,
+            )
+        finally:
+            self._discovery_lock.release()
+
+    def _bounded_cast_group_census(
+        self,
+        *,
+        discovered: list[dict] | None = None,
+        seen_names: set[str] | None = None,
+        seen_uuids: set[str] | None = None,
+    ) -> tuple[list, bool, set[str]]:
+        """Bounded get_chromecasts scan for group controllers and member inventory."""
+        group_casts: list = []
+        group_infos: list = []
+        inventory_uuids: set[str] = set()
+        scan_complete = False
+        casts: list = []
+        browser = None
+        try:
+            casts, browser = pychromecast.get_chromecasts(timeout=3)
+            try:
+                for c in casts:
+                    if getattr(c, "uuid", None) is not None:
+                        inventory_uuids.add(str(c.uuid))
+                    if getattr(c.cast_info, "cast_type", None) == CAST_TYPE_GROUP:
+                        group_infos.append(
+                            (
+                                c.cast_info.host,
+                                c.cast_info.port,
+                                c.cast_info.uuid,
+                                c.cast_info.model_name,
+                                c.cast_info.friendly_name,
+                            )
+                        )
+                        if discovered is not None and seen_names is not None and seen_uuids is not None:
+                            name = c.cast_info.friendly_name or "Google Cast Group"
+                            name_fold = name.casefold()
+                            dev_uuid = str(c.uuid or "").casefold()
+                            if (dev_uuid and dev_uuid not in seen_uuids) or (
+                                not dev_uuid and name_fold not in seen_names
+                            ):
+                                seen_names.add(name_fold)
+                                if dev_uuid:
+                                    seen_uuids.add(dev_uuid)
+                                discovered.append(
+                                    {
+                                        "name": name,
+                                        "room": extract_room_name(name),
+                                        "model": c.cast_info.model_name or "Google Cast Group",
+                                        "uuid": str(c.uuid),
+                                        "host": c.cast_info.host,
+                                        "port": c.cast_info.port,
+                                        "kind": "group",
+                                        "is_group": True,
+                                        "enabled": not self.is_disabled(name),
+                                    }
+                                )
+                        continue
+                    self.cast_group_state.register_member(getattr(c, "uuid", None))
+                    if discovered is not None and seen_names is not None and seen_uuids is not None:
+                        name = c.cast_info.friendly_name
+                        name_fold = name.casefold()
+                        dev_uuid = str(c.uuid or "").casefold()
+                        if (dev_uuid and dev_uuid not in seen_uuids) or (
+                            not dev_uuid and name_fold not in seen_names
+                        ):
+                            seen_names.add(name_fold)
+                            if dev_uuid:
+                                seen_uuids.add(dev_uuid)
+                            discovered.append(
+                                {
+                                    "name": name,
+                                    "room": extract_room_name(name),
+                                    "model": c.cast_info.model_name or "Google Cast",
+                                    "uuid": str(c.uuid),
+                                    "host": c.cast_info.host,
+                                    "port": c.cast_info.port,
+                                    "enabled": not self.is_disabled(name),
+                                }
+                            )
+                scan_complete = bool(casts)
+            finally:
+                try:
+                    if browser is not None:
+                        browser.stop_discovery()
+                except Exception as exc:
+                    log.debug("stop_discovery failed during speaker scan: %s", exc)
+                for c in casts:
+                    try:
+                        c.disconnect()
+                    except Exception as exc:
+                        log.debug("Cast cleanup after discovery failed: %s", exc)
+        except Exception as exc:
+            log.debug("pychromecast get_chromecasts error: %s", exc)
+        if scan_complete:
+            for info in group_infos:
+                group_cast = None
+                try:
+                    group_cast = pychromecast.get_chromecast_from_host(info)
+                    group_cast.wait(timeout=5)
+                    group_casts.append(group_cast)
+                except Exception as exc:
+                    scan_complete = False
+                    log.info("Could not maintain Cast Group status connection (%s)", type(exc).__name__)
+                    if group_cast is not None:
+                        try:
+                            group_cast.disconnect()
+                        except Exception:
+                            pass
+        return group_casts, scan_complete, inventory_uuids
+
     def _discover_unlocked(self):
         discovered = []
-        group_casts = []
-        group_infos = []
-        inventory_uuids = set()
-        scan_complete = False
         seen_names = set()
         seen_uuids = set()
 
@@ -441,87 +560,11 @@ class CastManager:
                     })
 
         # 2. Standard pychromecast discovery (Linux / fallback)
-        try:
-            casts, browser = pychromecast.get_chromecasts(timeout=3)
-            try:
-                for c in casts:
-                    if getattr(c, "uuid", None) is not None:
-                        inventory_uuids.add(str(c.uuid))
-                    if getattr(c.cast_info, "cast_type", None) == CAST_TYPE_GROUP:
-                        group_infos.append((
-                            c.cast_info.host,
-                            c.cast_info.port,
-                            c.cast_info.uuid,
-                            c.cast_info.model_name,
-                            c.cast_info.friendly_name,
-                        ))
-                        name = c.cast_info.friendly_name or "Google Cast Group"
-                        name_fold = name.casefold()
-                        dev_uuid = str(c.uuid or "").casefold()
-                        if (dev_uuid and dev_uuid not in seen_uuids) or (not dev_uuid and name_fold not in seen_names):
-                            seen_names.add(name_fold)
-                            if dev_uuid:
-                                seen_uuids.add(dev_uuid)
-                            discovered.append({
-                                "name": name,
-                                "room": extract_room_name(name),
-                                "model": c.cast_info.model_name or "Google Cast Group",
-                                "uuid": str(c.uuid),
-                                "host": c.cast_info.host,
-                                "port": c.cast_info.port,
-                                "kind": "group",
-                                "is_group": True,
-                                "enabled": not self.is_disabled(name),
-                            })
-                        continue
-                    self.cast_group_state.register_member(getattr(c, "uuid", None))
-                    name = c.cast_info.friendly_name
-                    name_fold = name.casefold()
-                    dev_uuid = str(c.uuid or "").casefold()
-                    if (dev_uuid and dev_uuid not in seen_uuids) or (not dev_uuid and name_fold not in seen_names):
-                        seen_names.add(name_fold)
-                        if dev_uuid:
-                            seen_uuids.add(dev_uuid)
-                        discovered.append({
-                            "name": name,
-                            "room": extract_room_name(name),
-                            "model": c.cast_info.model_name or "Google Cast",
-                            "uuid": str(c.uuid),
-                            "host": c.cast_info.host,
-                            "port": c.cast_info.port,
-                            "enabled": not self.is_disabled(name),
-                        })
-                scan_complete = bool(casts)
-            finally:
-                try:
-                    browser.stop_discovery()
-                except Exception as exc:
-                    log.debug("stop_discovery failed during speaker scan: %s", exc)
-                for c in casts:
-                    try:
-                        c.disconnect()
-                    except Exception as exc:
-                        # Discovery returns some Cast objects before their socket
-                        # thread starts. Their disconnect() can raise RuntimeError;
-                        # cleanup must not abort the scan or mask its result.
-                        log.debug("Cast cleanup after discovery failed: %s", exc)
-        except Exception as exc:
-            log.debug("pychromecast get_chromecasts error: %s", exc)
-        if scan_complete:
-            for info in group_infos:
-                group_cast = None
-                try:
-                    group_cast = pychromecast.get_chromecast_from_host(info)
-                    group_cast.wait(timeout=5)
-                    group_casts.append(group_cast)
-                except Exception as exc:
-                    scan_complete = False
-                    log.info("Could not maintain Cast Group status connection (%s)", type(exc).__name__)
-                    if group_cast is not None:
-                        try:
-                            group_cast.disconnect()
-                        except Exception:
-                            pass
+        group_casts, scan_complete, inventory_uuids = self._bounded_cast_group_census(
+            discovered=discovered,
+            seen_names=seen_names,
+            seen_uuids=seen_uuids,
+        )
         self.cast_group_state.reconcile(
             group_casts,
             complete=scan_complete,

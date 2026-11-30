@@ -77,13 +77,28 @@ def _atomic_write_json(path: Path, data: dict) -> None:
 
 
 def sanitize_cloud_catalog(catalog: dict[str, Any]) -> dict[str, Any]:
-    """Remove bridge-local cold-start preferences from every cloud catalog copy."""
+    """Remove bridge-local cold-start and Voice Scene selection preferences from cloud copies."""
     local_keys = {
         "voice_cold_start",
         "voice_cold_start_enabled",
         "voice_cold_start_selection",
         "voice_cold_start_artist",
     }
+    local_scene_keys = {
+        "scene_kind",
+        "template_key",
+        "destination_override",
+        "selection_type",
+        "selection_params",
+        "safety_policy",
+        "dry_run",
+        "created_at",
+        "updated_at",
+        "sync_status",
+        "last_sync_error",
+        "last_synced_fingerprint",
+    }
+
     def strip_local_preferences(value):
         if isinstance(value, dict):
             return {
@@ -95,7 +110,25 @@ def sanitize_cloud_catalog(catalog: dict[str, Any]) -> dict[str, Any]:
             return [strip_local_preferences(item) for item in value]
         return value
 
-    return strip_local_preferences(catalog)
+    cleaned = strip_local_preferences(catalog)
+    if isinstance(cleaned, dict):
+        if isinstance(cleaned.get("voice_scenes"), list):
+            cleaned["voice_scenes"] = [
+                {k: v for k, v in item.items() if k not in local_scene_keys}
+                for item in cleaned["voice_scenes"]
+                if isinstance(item, dict)
+            ]
+        elif (DATA_DIR / "voice_scenes.json").exists():
+            try:
+                from .voice_scenes import VoiceSceneRegistry
+
+                scenes = VoiceSceneRegistry().build_sanitized_cloud_scenes(
+                    cleaned.get("speakers") or []
+                )
+                cleaned["voice_scenes"] = scenes
+            except Exception as exc:
+                log.warning("Could not project voice scenes for cloud catalog: %s", exc)
+    return cleaned
 
 
 def _mirror_cloud_run_catalog(write_path: Path) -> None:
@@ -132,23 +165,47 @@ def save_catalog_data(data: dict[str, Any], *, sync_cloud: bool = True) -> dict[
         return migrated
 
 
-def _maybe_schedule_google_home_push(catalog: dict[str, Any]) -> None:
+def _combined_google_home_fingerprint(catalog: dict[str, Any]) -> str:
+    speaker_fp = google_home_sync_fingerprint(catalog.get("speakers") or [])
+    if not (DATA_DIR / "voice_scenes.json").exists():
+        return speaker_fp
+    try:
+        from .voice_scenes import VoiceSceneRegistry
+
+        scene_fp = VoiceSceneRegistry().sync_fingerprint(catalog.get("speakers") or [])
+    except Exception as exc:
+        log.debug("Voice scene fingerprint skipped: %s", exc)
+        return speaker_fp
+    return f"{speaker_fp}::{scene_fp}" if scene_fp else speaker_fp
+
+
+def _maybe_schedule_google_home_push(catalog: dict[str, Any]) -> dict[str, Any] | None:
     """Debounced catalog push only when Google Home SYNC metadata changed."""
     try:
         from . import catalog_sync as gh_sync
 
         state = gh_sync.load_sync_state()
-        fingerprint = google_home_sync_fingerprint(catalog.get("speakers") or [])
+        fingerprint = _combined_google_home_fingerprint(catalog)
         if state.get("last_gh_fingerprint") == fingerprint and state.get("last_push_status") in {
             "succeeded",
             "pending",
             "configured",
         }:
-            return
+            return {"status": "unchanged", "sync_scheduled": False}
         gh_sync.save_sync_state({"last_gh_fingerprint": fingerprint})
-        gh_sync.bump_and_schedule_push(delay_sec=2.0)
+        pushed = gh_sync.bump_and_schedule_push(delay_sec=2.0)
+        return {"status": "pending", "sync_scheduled": True, "version": pushed.get("version")}
     except Exception as exc:
         log.debug("Google Home push schedule skipped: %s", exc)
+        return None
+
+
+def schedule_google_home_sync() -> dict[str, Any]:
+    """Schedule a debounced Google Home catalog sync if SYNC metadata changed."""
+    with _CATALOG_LOCK:
+        catalog = load_catalog_data()
+        result = _maybe_schedule_google_home_push(catalog)
+        return result or {"status": "skipped", "sync_scheduled": False}
 
 
 def load_disabled_speakers_from_catalog() -> set[str]:

@@ -102,6 +102,7 @@ class SpeakerQueue(MediaStatusListener):
         self.original = []
         self.current = None
         self.repeat = False
+        self.active_voice_scene_id: str | None = None
         self.armed = False
         self.generation = 0
         self.play_generation = 0
@@ -715,6 +716,7 @@ class SpeakerQueue(MediaStatusListener):
             self.queue.clear()
             self.original = []
             self.current = None
+            self.active_voice_scene_id = None
             try:
                 receiver = getattr(getattr(self.cast, "socket_client", None), "receiver_controller", None)
                 if receiver is not None:

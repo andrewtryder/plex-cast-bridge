@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Callable
 from uuid import UUID
 
 from pychromecast.controllers.media import MediaStatusListener
@@ -97,8 +98,9 @@ class CastGroupState:
     trusted. Missing, stale, or disconnected group evidence is always unknown.
     """
 
-    def __init__(self):
+    def __init__(self, *, census_refresh: Callable[[], None] | None = None):
         self.lock = threading.RLock()
+        self._census_refresh = census_refresh
         self.groups: dict[str, object] = {}
         self.controllers: dict[str, _GroupListener] = {}
         self.memberships: dict[str, set[str]] = {}
@@ -169,23 +171,38 @@ class CastGroupState:
                     self._stable_census_count = 1
                 self.census_at = time.monotonic()
                 self.census_complete = self._stable_census_count >= 2
-            else:
+            elif complete:
+                # Completed scan with zero inventory is not proof of no Cast Groups.
                 self._stable_census_count = 0
                 self._inventory_signature = None
                 self.census_complete = False
                 self.census_at = None
-            if self.controllers and self._refresh_thread is None:
-                self._refresh_thread = threading.Thread(
-                    target=self._refresh_loop,
-                    name="cast-group-status-refresh",
-                    daemon=True,
-                )
-                self._refresh_thread.start()
+            # Incomplete scans leave the previous census snapshot in place (classify
+            # may return unknown once stale; controllers and memberships stay intact).
+            self._ensure_refresh_thread()
+
+    def _ensure_refresh_thread(self) -> None:
+        with self.lock:
+            if self._refresh_thread is not None:
+                return
+            if not (self.controllers or self.census_complete or self._census_refresh):
+                return
+            self._refresh_thread = threading.Thread(
+                target=self._refresh_loop,
+                name="cast-group-status-refresh",
+                daemon=True,
+            )
+            self._refresh_thread.start()
 
     def _refresh_loop(self):
         while not self._refresh_stop.wait(GROUP_REFRESH_INTERVAL):
             with self.lock:
                 controllers = list(self.controllers.values())
+            if self._census_refresh is not None:
+                try:
+                    self._census_refresh()
+                except Exception:
+                    pass
             for controller in controllers:
                 try:
                     controller.refresh()
