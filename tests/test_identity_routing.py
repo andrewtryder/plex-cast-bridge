@@ -956,6 +956,8 @@ def test_dashboard_stop_during_voice_selection_wins_shared_queue_generation(
 def test_name_catalog_ip_reassignment_cannot_verify_constructor_uuid(tmp_path, monkeypatch):
     manager = CastManager(catalog_path=_write_catalog(tmp_path, [_mb_record()]))
     monkeypatch.setattr(pychromecast, "get_chromecasts", lambda **_kwargs: ([], MagicMock()))
+    listed = MagicMock(return_value=([], MagicMock()))
+    monkeypatch.setattr(pychromecast, "get_listed_chromecasts", listed)
     monkeypatch.setattr(
         pychromecast.dial,
         "get_device_info",
@@ -968,6 +970,7 @@ def test_name_catalog_ip_reassignment_cannot_verify_constructor_uuid(tmp_path, m
         manager.get("Master Bedroom display")
 
     connect.assert_not_called()
+    listed.assert_called_once()
     assert f"uuid:{MB_UUID}" not in manager.speakers
 
 
@@ -997,6 +1000,10 @@ def test_pychromecast_host_factory_uuid_is_only_constructor_input(monkeypatch):
 def test_name_failed_independent_verification_never_shares_uuid_queue(tmp_path, monkeypatch):
     manager = CastManager(catalog_path=_write_catalog(tmp_path, [_mb_record()]))
     monkeypatch.setattr(pychromecast, "get_chromecasts", lambda **_kwargs: ([], MagicMock()))
+    listed = MagicMock(return_value=([], MagicMock()))
+    monkeypatch.setattr(pychromecast, "get_listed_chromecasts", listed)
+    connect = MagicMock()
+    monkeypatch.setattr(pychromecast, "get_chromecast_from_host", connect)
     monkeypatch.setattr(
         pychromecast.dial,
         "get_device_info",
@@ -1004,6 +1011,8 @@ def test_name_failed_independent_verification_never_shares_uuid_queue(tmp_path, 
     )
     with pytest.raises(ValueError, match="Speaker not found"):
         manager.get("Master Bedroom display")
+    connect.assert_not_called()
+    listed.assert_called_once()
     assert f"uuid:{MB_UUID}" not in manager.speakers
     with pytest.raises(ValueError, match="Cast UUID"):
         manager.get_device("plex-jukebox:Master Bedroom")
