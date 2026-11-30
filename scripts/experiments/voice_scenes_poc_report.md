@@ -1,8 +1,8 @@
 # Google Home Voice Presets Proof of Concept — Dynamic Voice Scenes Report
 
-- **Date:** 28 November 2026
+- **Date:** 29 November 2026 (initial POC 28 November 2026)
 - **Branch:** `exp/google-home-voice-scenes` (branched off `docs/native-voice-discovery-research` at `76c5ac9`, itself branched cleanly from `main` at `eb0c885ce8e1b698f93fc19de32257484c46569b`)
-- **Status:** Offline experimental prototype verified by unit/integration tests only. **No production Cloud Run deployment, Google Home resync/relink, or physical Nest hardware playback was performed.**
+- **Status:** Offline regression suite verified AND **live operator-approved Cloud Run + Docker hardware trial completed for Gates 1–7 and partial Gate 8** (`Plex Radio` cold start from Nest Hub `Backdrop` idle, active Plex non-interruption, and native in-session stop). External non-Plex app and active Cast Group Gate 8 hardware checks remain open.
 
 ---
 
@@ -89,7 +89,8 @@ Stored atomically in `DATA_DIR/voice_scenes.json` (mode `0600`) or SQLite in pro
 | `destination_device_id` | Local + Cloud | Stable speaker `google_home_device_id` (validated non-removed, exposed, and non-group in this POC; group policy can be added later with verified group safety). |
 | `room_hint` | Local + Cloud | Optional room hint defaulting to destination speaker's `room_hint`. |
 | `selection_type`, `selection_params` | **Local only** | Reusable dynamic selection rule resolved at activation time. |
-| `safety_policy` | **Local only** | Default `"idle_only"` (extensible to `"idle_or_owned"` only after explicit operator policy design). |
+| `safety_policy` | **Local only** | Default `"idle_only"` (never interrupts any active/paused session or Cast Group). Future production dashboard toggle supports opting a scene into `"idle_or_plex_owned"` (*Allow replacing active Plex playback*), while still never interrupting external non-Plex apps or active Cast Groups. |
+| `dry_run` | **Local only** | Default `true` for safe Gate 1–6 routing verification before enabling Cast playback. |
 | `created_at`, `updated_at` | **Local only** | UTC ISO-8601 timestamps. |
 | `deleted` | Local (+ tombstone) | Soft-delete tombstone prevents ID reuse and lets fulfillment reject stale cloud references cleanly. |
 | `sync_status`, `last_sync_error` | **Local only** | `"pending"`, `"synced"`, `"failed"`, `"not_exposed"`, or `"deleted"`. |
@@ -147,29 +148,25 @@ See [`google-home-automation.example.yaml`](voice_scenes_poc/google-home-automat
 
 ```yaml
 metadata:
-  name: Plex Cast Bridge Voice Scene Presets (UNVERIFIED Example)
-  description: >
-    Example routines mapping fixed spoken phrases to Google Home Scene
-    activations for Plex Cast Bridge presets. Unverified on physical hardware.
+  name: Plex Radio Test
+  description: Voice Scene routine mapping a fixed spoken phrase to Plex Radio
 
 automations:
-  # UNVERIFIED on physical hardware: fixed phrase -> library shuffle preset
-  - starters:
-      - type: assistant.event.OkGoogle
-        eventData:
-          query:
-            is: "play plex radio"
-    actions:
-      - type: device.command.ActivateScene
-        devices:
-          - Plex Radio - Master Bedroom
-        activate: true
+  starters:
+    - type: assistant.event.OkGoogle
+      eventData: query
+      is: play plex radio
+  actions:
+    - type: device.command.ActivateScene
+      devices:
+        - Plex Radio - Master Bedroom
+      activate: true
 ```
 
-> [!WARNING]
-> **Unverified Spoken Phrases:** All example spoken phrases below are **UNVERIFIED on physical Nest hardware** until tested in an approved hardware acceptance window:
-> - **Direct Scene activation (no Routine needed):** *"Hey Google, activate Plex Radio"*, *"Hey Google, start Plex Radio"*, *"Hey Google, start DJ Shadow Mix in Master Bedroom"*.
-> - **User-defined Routine / Script Editor alternative:** Maps natural phrasing like *"Hey Google, play Plex Radio"* (`assistant.event.OkGoogle`) to `device.command.ActivateScene` (`activate: true`), avoiding Google Assistant's default media-provider search interception when "play" is spoken.
+> [!NOTE]
+> **Phrase Verification Status:**
+> - **Hardware-observed (via Script Editor Routine):** *"Hey Google, play plex radio"* routed reliably from an idle Nest Hub display through `Plex Radio - Master Bedroom` (`ActivateScene`) to audible Plex playback (`2026-11-30T01:08:53Z`–`01:09:02Z`), and *"Hey Google, stop plex radio"* stopped the active Cast session natively (`2026-11-30T01:28:23Z`).
+> - **Still UNVERIFIED on physical hardware:** Direct Scene activation without a Routine (e.g., *"Hey Google, activate Plex Radio"*, *"Hey Google, start Plex Radio"*), room-disambiguated phrases, and Preferred Artist Scene presets.
 
 ---
 
@@ -177,32 +174,37 @@ automations:
 
 ### Separated Acceptance Gates
 
-| Gate | Description | Verification Evidence Required |
-| --- | --- | --- |
-| **1. Scene SYNC** | Google Home synchronizes the test `SCENE` devices from Cloud Run `SYNC`. | Cloud Run `SYNC` log + Google Home app shows test scene(s) under the expected room. |
-| **2. Automation visibility** | The synced `SCENE` appears as an actionable device in Google Home Routines / Script Editor. | Screenshot/log of Scene listed under `device.command.ActivateScene` actions. |
-| **3. Spoken activation reaches Cloud Run** | Spoken phrase (direct or Routine) triggers Cloud Run `/fulfillment`. | Cloud Run log shows incoming `action.devices.EXECUTE` correlated to timestamp. |
-| **4. Expected `EXECUTE` payload** | `EXECUTE` targets exact `plex-scene:<id>` with `action.devices.commands.ActivateScene` and `deactivate: false`. | Sanitized fulfillment log confirms `scene_id` + command + Pub/Sub publish (no artist text). |
-| **5. Existing Pub/Sub delivery** | Existing Pub/Sub subscription delivers `activate_scene` message to local subscriber. | Local bridge log shows message receipt and `message_id` ack. |
-| **6. Local preset resolution** | `VoiceSceneExecutor` resolves expected tracks (`library_shuffle` or unique `preferred_artist`). | Dry-run output records `status=dry_run_ready`, `scene_id`, `track_count > 0` with zero Cast load. |
-| **7. Audible playback from idle** | **Only after Gates 1–6 pass & operator approves live playback:** confirmed-idle Nest plays resolved selection at safe reduced volume. | Fresh Cast `PLAYING`, advancing `position_ms`, and user audible confirmation. |
-| **8. Safety non-interruption** | Active external Cast app, paused external media, and active Cast Group playback are never interrupted. | `VoiceSceneExecutor` returns `skipped_*` / `group_*` and existing audio continues untouched. |
+| Gate | Description | Status | Observed Evidence (Sanitized) |
+| --- | --- | --- | --- |
+| **1. Scene SYNC** | Google Home synchronizes the test `SCENE` devices from Cloud Run `SYNC`. | **PASS** | Automatic debounced `PUT /internal/catalog` (`v34`) → HomeGraph `Request Sync` (`accepted`) → `POST /fulfillment` (`200 OK`, `2026-11-29T02:01:01Z`). Confirmed `SCENE` devices do not appear in the main Devices tab; they appear in Script Editor / Automations. |
+| **2. Automation visibility** | The synced `SCENE` appears as an actionable device in Google Home Routines / Script Editor. | **PASS** | `Plex Radio - Master Bedroom` appeared in Google Home Web Script Editor autocomplete under `device.command.ActivateScene` and passed Validate/Save. |
+| **3. Spoken activation reaches Cloud Run** | Spoken phrase triggers Cloud Run `/fulfillment`. | **PASS** | Spoken *"Hey Google, play plex radio"* on the Nest Hub display triggered `POST /fulfillment` (`action.devices.EXECUTE`) at `2026-11-29T02:44:50Z` (dry-run) and `2026-11-30T01:08:53Z` (live). |
+| **4. Expected `EXECUTE` payload** | `EXECUTE` targets exact `plex-scene:<id>` with `ActivateScene` (`deactivate: false`). | **PASS** | Cloud Run logged `Publishing activate_scene for scene 'plex-scene:9b89ff1b94e85845' to device 'plex-jukebox:Master Bedroom'`. |
+| **5. Existing Pub/Sub delivery** | Existing Pub/Sub subscription delivers `activate_scene` message to local subscriber. | **PASS** | Bridge received `action=activate_scene` ~1.1s after Cloud Run receipt (`01:08:54.517Z`). |
+| **6. Local preset resolution** | `VoiceSceneExecutor` resolves expected tracks safely. | **PASS** | With `dry_run=true`, read-only `inspect_scene_cast_session` confirmed `idle` on Nest Hub Backdrop (`E8C28D3C`) and returned `status="dry_run_ready"`, `track_count=15` with zero Cast playback. |
+| **7. Audible playback from idle** | Confirmed-idle Nest plays resolved selection at safe volume. | **PASS** | After flipping `dry_run=false` (`sync.status="unchanged"`, no extra `Request Sync`), spoken *"Hey Google, play plex radio"* transitioned Cast `idle` → `buffering` → `playing` (`01:09:02Z`, ~8.6s end-to-end) with user-confirmed audible playback. |
+| **8. Safety non-interruption** | Active Plex, external Cast app, and active Cast Group playback are never interrupted. | **Partial PASS** | **Active Plex:** Repeating *"Hey Google, play plex radio"* during active playback (`01:25:45Z`) logged `voice scene skipped: plex_active` in ~197ms with zero queue replacement. **External app & active Cast Group:** Not yet tested on physical hardware. |
 
-### Mandatory Two-Stage Execution & Cloud Deployment Approval Gate
+### Hardware Findings During Live Trial (`2026-11-29` / `2026-11-30 UTC`)
 
-> [!CAUTION]
-> **STOPPED PENDING OPERATOR APPROVAL:** Live hardware testing is **NOT** authorized in this task. Do not deploy to Cloud Run, modify production catalog state, or run simultaneous Pub/Sub subscribers without explicit operator approval.
+1. **Nest Hub Ambient Screen (`Backdrop`) & Idle Cast Group:**
+   - The first dry-run voice attempt (`2026-11-29T02:44:57Z`) reached the local bridge and safely returned `voice scene skipped: indeterminate` because an idle Nest Hub sits in Google's **Backdrop** app (`appId: "E8C28D3C"`, `isIdleScreen: true`, no `isStandBy` key, no `urn:x-cast:com.google.cast.media` namespace), and an idle Cast Group returns `RECEIVER_STATUS` with no `applications` key.
+   - Commit `15aea69` added `inspect_scene_cast_session()` in [`voice_scenes.py`](../../src/plex_cast_bridge/voice_scenes.py) to recognize `E8C28D3C` with `isIdleScreen: true` (and no media namespace) plus fresh Cast Group `RECEIVER_STATUS` checks, while staying fail-closed on active/unknown apps or disconnected groups.
+2. **In-Session Stop Without `sceneReversible`:**
+   - Saying *"Hey Google, stop plex radio"* during playback (`2026-11-30T01:28:23Z`) ended the active Cast session (`Cast status: session ended`) via Google Cast's native on-device transport handling with zero Cloud Run `/fulfillment` hit—confirming `sceneReversible: false` does not prevent stopping playback by voice.
+
+### Execution & Rollback Governance
+
+> [!NOTE]
+> **Approved Candidate Deployment Status:** With operator authorization, the candidate Cloud Run revision (`plex-google-home-fulfillment-00015-cf8`, built with `scripts/cloud_run_upgrade.py` preflight/apply preserving Firestore link state and OAuth tokens) and local Docker image (`plex-cast-bridge:voice-scenes-poc` with pre-upgrade backup) were deployed for Gates 1–8 verification. Production `main` remains untouched at `eb0c885`.
 
 1. **Stage A — Dry-Run Routing Verification (`dry_run=True`, zero playback possible):**
-   - Must verify Gates 1–6 first while `VoiceSceneExecutor(..., dry_run=True)` is active so no Cast playback can occur.
-2. **Stage B — Controlled Live Playback (requires Stage A pass + explicit operator approval):**
-   - Only after Stage A proves reliable routing, enable `dry_run=False` for one isolated test speaker at reduced volume (minimum of current level, `0.12`, and configured max) and verify Gates 7–8.
-3. **Proposed Candidate Cloud Run Deployment, Isolation, and Rollback Procedure (for approval):**
-   - **Pre-change capture:** Run `scripts/release_acceptance.py capture-cloud` and `capture` against production, and back up `DATA_DIR` + `catalog.json`.
-   - **Candidate image:** Build a digest-pinned Cloud Run image containing experimental `SCENE` support in `smart_home.py` (keeping all `SPEAKER` traits including `Channel` and `AppSelector` untouched).
-   - **Staged deploy (`cloud_run_upgrade.py`):** Run `--preflight-file` then `--apply` so Firestore `home_link`, OAuth refresh tokens, and `agentUserId` are verified unchanged before and after routing traffic.
-   - **Pub/Sub single-subscriber isolation:** Follow [`docs/voice-cold-start-acceptance.md`](../../docs/voice-cold-start-acceptance.md): **never** run two subscribers on the production Pub/Sub subscription simultaneously. Stop the live bridge cleanly during an approved maintenance window, start the isolated candidate worker with a **separate** copy of `DATA_DIR` (cloud catalog push disabled except for the approved test scenes), run Gates 1–8, then stop the candidate before restarting production.
-   - **Rollback:** Re-point Cloud Run traffic back to the prior recorded revision digest via `scripts/cloud_run_upgrade.py`, restore the pre-test `catalog.json` snapshot (without relinking Google Home), run `Request Sync`, and restart the untouched production bridge container against its untouched production `DATA_DIR`.
+   - Verified Gates 1–6 first while `dry_run=True` was active so no Cast playback could occur.
+2. **Stage B — Controlled Live Playback (operator-approved):**
+   - Flipped `dry_run=False` for `plex-scene:9b89ff1b94e85845` without triggering `Request Sync` and verified Gate 7 + active-Plex Gate 8 on the target Nest Hub display; external-app and active-Cast-Group Gate 8 tests remain pending.
+3. **Rollback Procedure (when restoring pre-experiment production):**
+   - **Cloud Run:** Re-point traffic via `scripts/cloud_run_upgrade.py` to the recorded pre-experiment digest (`@sha256:b031060eee3118cf2a7a4747102a37707c0de6b477827b3945f1cbd769f81e7f`, revision `plex-google-home-fulfillment-00014-2nj`).
+   - **Local Docker:** Restore the pre-experiment `docker-compose.yml` image without modifying `DATA_DIR`, delete/hide test scenes if desired, and let debounced sync update HomeGraph without relinking Google Home.
 
 ---
 
@@ -238,11 +240,11 @@ Only after hardware Gates 1–8 pass and the operator approves merging:
 - `enabled` (`BOOLEAN`), `google_home_visible` (`BOOLEAN`), `deleted` (`BOOLEAN`)
 - `destination_device_id` (`TEXT NOT NULL`), `room_hint` (`TEXT`)
 - `selection_type` (`TEXT NOT NULL`), `selection_params` (`JSON NOT NULL`)
-- `safety_policy` (`TEXT NOT NULL DEFAULT 'idle_only'`)
+- `safety_policy` (`TEXT NOT NULL DEFAULT 'idle_only'` — `'idle_only'` or `'idle_or_plex_owned'`), `dry_run` (`BOOLEAN NOT NULL DEFAULT 1`)
 - `created_at`, `updated_at`, `sync_status`, `last_sync_error`
 
 ### Voice Scenes Dashboard Section (Zero YAML/Code Editing)
 
 1. **Recommended Scenes Panel:** Cards generated locally from Plex playlists, genres, decades, top/recent/favorite/underplayed rules (plus optional Gemini suggestions), each with *"Approve & Name"* -> opens prefilled Scene modal.
-2. **Custom Scenes Table:** Lists user-created scenes with **Enable/Disable** toggle, **Show in Google Home** toggle, **Rename**, **Duplicate**, **Delete**, **Destination Speaker** selector, **Music-Selection Config** (`library_shuffle`, `preferred_artist`, and future rule types), **Sync Status** badge (`synced` / `pending` / `failed` + retry button), and **Test Selection (No Playback)** dry-run button displaying resolved tracks/count.
+2. **Custom Scenes Table:** Lists user-created scenes with **Enable/Disable** toggle, **Show in Google Home** toggle, **Allow replacing active Plex playback** toggle (`safety_policy`: `idle_only` vs. `idle_or_plex_owned` — **never** interrupts external non-Plex Cast apps or active Cast Groups), **Rename**, **Duplicate**, **Delete**, **Destination Speaker** selector, **Music-Selection Config** (`library_shuffle`, `preferred_artist`, and future rule types), **Sync Status** badge (`synced` / `pending` / `failed` + retry button), and **Test Selection (No Playback)** dry-run button displaying resolved tracks/count.
 3. **Suggested Spoken Phrases & Optional Routines Helper:** Displays the synced Google Home label (e.g., `Plex Radio - Master Bedroom`), direct phrases (*"Activate Plex Radio"* — marked unverified until tested), and copy-ready optional Google Home Routine / Script Editor guidance for personalized *"Play …"* phrasing without requiring users to edit code or YAML for normal scene management.
