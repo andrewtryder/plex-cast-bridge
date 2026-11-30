@@ -10,7 +10,9 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
 
   const $ = (id) => document.getElementById(id);
   const SPEAKER_KEY = 'plex_cast_selected_speaker';
-  const VOLUME_MEMORY_KEY = 'plex_cast_volume_memory';
+  const LEGACY_VOLUME_KEY = 'plex_cast_volume_memory';
+  const VOLUME_MEMORY_KEY = 'plex_cast_volume_memory_by_speaker';
+  const MUTE_MEMORY_KEY = 'plex_cast_mute_by_speaker';
   const THEME_KEY = 'pcb_theme';
   const POLL_MS = 5000;
 
@@ -27,8 +29,56 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
   let plexStatus = { linked: false, plex_ready: false };
   let plexPollTimer = null;
   let plexConnecting = false;
-  let volumeBeforeMute = Number(localStorage.getItem(VOLUME_MEMORY_KEY)) || null;
-  let volumeMuted = false;
+
+  function readVolumeMap() {
+    try {
+      const raw = localStorage.getItem(VOLUME_MEMORY_KEY);
+      if (raw) return JSON.parse(raw);
+    } catch {
+      /* ignore */
+    }
+    const legacy = Number(localStorage.getItem(LEGACY_VOLUME_KEY));
+    if (Number.isFinite(legacy) && legacy > 0) {
+      return { __legacy: legacy };
+    }
+    return {};
+  }
+
+  function readMuteMap() {
+    try {
+      return JSON.parse(localStorage.getItem(MUTE_MEMORY_KEY) || '{}');
+    } catch {
+      return {};
+    }
+  }
+
+  let volumeMutedMap = readMuteMap();
+
+  function speakerVolumeMemory(speaker) {
+    if (!speaker) return null;
+    const map = readVolumeMap();
+    const value = map[speaker] ?? map.__legacy;
+    return value != null ? Number(value) : null;
+  }
+
+  function saveSpeakerVolumeMemory(speaker, pct) {
+    if (!speaker) return;
+    const map = readVolumeMap();
+    delete map.__legacy;
+    map[speaker] = pct;
+    localStorage.setItem(VOLUME_MEMORY_KEY, JSON.stringify(map));
+  }
+
+  function isSpeakerMuted(speaker) {
+    return Boolean(volumeMutedMap[speaker]);
+  }
+
+  function setSpeakerMuted(speaker, muted) {
+    if (!speaker) return;
+    volumeMutedMap[speaker] = Boolean(muted);
+    localStorage.setItem(MUTE_MEMORY_KEY, JSON.stringify(volumeMutedMap));
+  }
+
   const SETTINGS_TITLES = {
     connections: 'Connections',
     playback: 'Playback',
@@ -401,14 +451,13 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
     $('volumeValue').textContent = `${v}%`;
     const muteBtn = $('muteToggle');
     if (muteBtn) {
-      const muted = volumeMuted && v === 0;
+      const muted = Boolean(selected) && isSpeakerMuted(selected) && v === 0;
       muteBtn.setAttribute('aria-pressed', muted ? 'true' : 'false');
       muteBtn.textContent = muted ? 'Unmute' : 'Mute';
     }
-    if (v > 0) {
-      volumeMuted = false;
-      volumeBeforeMute = v;
-      localStorage.setItem(VOLUME_MEMORY_KEY, String(v));
+    if (v > 0 && selected) {
+      setSpeakerMuted(selected, false);
+      saveSpeakerVolumeMemory(selected, v);
     }
   }
 
@@ -465,6 +514,9 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
   }
 
   function applyPlayback(playback, { keepOutputSelection = false } = {}) {
+    if (playback?.speaker && selected && playback.speaker !== selected) {
+      return;
+    }
     lastPlayback = playback || null;
     const track = playback?.current_track;
     const state = playback?.state || 'IDLE';
@@ -908,15 +960,14 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
     try {
       const data = await api('/api/status');
       const sessions = data && typeof data === 'object' ? data : {};
-      const keys = Object.keys(sessions);
       let playback = null;
-      if (selected && sessions[selected]) {
-        playback = sessions[selected];
-      } else if (keys.length) {
-        playback = sessions[keys[0]];
+      if (selected) {
+        if (sessions[selected]) {
+          playback = { ...sessions[selected], speaker: selected };
+        } else {
+          playback = { state: 'IDLE', speaker: selected, current_track: null };
+        }
       }
-      // Polling may fall back to another active session when the chosen output
-      // is idle. Show that session's status without changing the user's output.
       applyPlayback(playback, { keepOutputSelection: true });
     } catch (err) {
       setConnection(false, 'Bridge unreachable');
@@ -927,14 +978,17 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
 
   async function sendTransport(action, extra = {}) {
     if (!selected || commandPending) return;
+    const targetSpeaker = selected;
     commandPending = true;
     setTransportEnabled(true);
     try {
       const data = await api('/api/transport', {
         method: 'POST',
-        body: JSON.stringify({ action, speaker: selected, ...extra }),
+        body: JSON.stringify({ action, speaker: targetSpeaker, ...extra }),
       });
-      applyPlayback(data);
+      if (selected === targetSpeaker) {
+        applyPlayback({ ...data, speaker: targetSpeaker });
+      }
       return data;
     } catch (err) {
       announce(err.message || `Transport ${action} failed`);
@@ -980,6 +1034,12 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
     $('djTargetName').textContent = roomLabel(currentDevice());
     $('coverSub').textContent = roomLabel(currentDevice());
     announce(`Output set to ${roomLabel(currentDevice())}`);
+    if (selected && isSpeakerMuted(selected)) {
+      paintVolume(0);
+    } else if (selected) {
+      const mem = speakerVolumeMemory(selected);
+      if (mem != null) paintVolume(mem);
+    }
     refreshStatus();
   });
 
@@ -1024,10 +1084,9 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
     if (!selected) return;
     const slider = $('volume');
     const pct = Number(slider.value);
-    if (!volumeMuted && pct > 0) {
-      volumeBeforeMute = pct;
-      localStorage.setItem(VOLUME_MEMORY_KEY, String(pct));
-      volumeMuted = true;
+    if (!isSpeakerMuted(selected) && pct > 0) {
+      saveSpeakerVolumeMemory(selected, pct);
+      setSpeakerMuted(selected, true);
       paintVolume(0);
       try {
         await sendTransport('volume', { volume: 0 });
@@ -1036,8 +1095,8 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
       }
       return;
     }
-    const restore = volumeBeforeMute || Number(localStorage.getItem(VOLUME_MEMORY_KEY)) || 20;
-    volumeMuted = false;
+    const restore = speakerVolumeMemory(selected) || 20;
+    setSpeakerMuted(selected, false);
     paintVolume(restore);
     try {
       await sendTransport('volume', { volume: restore / 100 });
