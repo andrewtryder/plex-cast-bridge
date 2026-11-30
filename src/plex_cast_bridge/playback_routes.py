@@ -23,6 +23,23 @@ def _require_plex(request: Request):
     return plex
 
 
+def _require_music_library_item(plex, rating_key: str | int):
+    """Fetch a rating key only when it belongs to the linked music library section."""
+    try:
+        key = int(rating_key)
+    except ValueError as exc:
+        raise ValueError("Invalid rating key") from exc
+    item = plex.server.fetchItem(key)
+    section_key = str(plex.library.key)
+    item_section = getattr(item, "librarySectionID", None) or getattr(item, "sectionID", None)
+    if item_section is not None and str(item_section) != section_key:
+        raise ValueError("Item is not in the configured Plex music library")
+    itype = getattr(item, "type", None) or getattr(item, "TYPE", "")
+    if str(itype) not in {"track", "album", "artist"}:
+        raise ValueError("Only music library items can be played from Library browse")
+    return item
+
+
 def _compat_routes():
     from . import routes
 
@@ -291,7 +308,7 @@ async def library_play(request: Request, body: LibraryPlay):
     name = body.speaker or state.settings.default_speaker_name
 
     def run():
-        item = plex.server.fetchItem(int(body.rating_key))
+        item = _require_music_library_item(plex, body.rating_key)
         spk = state.cast.get(name)
         tracks = []
         itype = getattr(item, "type", None) or getattr(item, "TYPE", "")

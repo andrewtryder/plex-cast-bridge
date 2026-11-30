@@ -23,6 +23,9 @@ ENV/
 dist/
 build/
 
+# Node (local Playwright for browser tests; never commit)
+node_modules/
+
 # Testing & Caches
 .pytest_cache/
 .coverage

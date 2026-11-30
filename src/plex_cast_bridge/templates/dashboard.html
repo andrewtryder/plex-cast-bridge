@@ -35,14 +35,18 @@
     </a>
     <nav class="primary-nav" aria-label="Main navigation">
       <a id="navPlayer" href="#player" aria-current="page">Player</a>
+      <a id="navLibrary" href="#library">Library</a>
       <a id="navDj" href="#dj">DJ</a>
       <a id="navScenes" href="#scenes">Scenes</a>
       <a id="navSpeakers" href="#speakers">Speakers</a>
     </nav>
     <div class="masthead-right">
-      <div class="connection" id="connectionStatus" aria-live="polite">
+      <div class="connection" id="connectionStatus" aria-live="polite" title="Connecting…">
         <span class="dot" aria-hidden="true"></span><span id="connectionLabel">Connecting…</span>
       </div>
+      <button type="button" class="settings-btn" id="themeToggle" aria-label="Switch color theme" title="Color theme">
+        <svg class="icon sm" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4" fill="currentColor"/></svg>
+      </button>
       <a href="#settings" class="settings-btn" id="navSettings" aria-label="Settings" title="Settings">
         <svg class="icon" aria-hidden="true"><use href="#settings-icon"/></svg>
       </a>
@@ -53,6 +57,10 @@
 <div class="shell">
 <main id="main">
   <section class="page" id="playerPage" aria-label="Player">
+    <div class="setup-banner" id="setupBanner" hidden role="status">
+      <p class="setup-banner-text" id="setupBannerText"></p>
+      <a class="accent-button btn-sm setup-banner-cta" id="setupBannerBtn" href="#settings">Open Settings</a>
+    </div>
     <div class="player-layout">
       <div class="cover" id="cover" role="img" aria-label="Album artwork placeholder">
         <img class="cover-art" id="coverArt" alt="" hidden>
@@ -95,9 +103,12 @@
               <svg class="icon sm" aria-hidden="true"><use href="#down-icon"/></svg>
             </div>
           </div>
-          <div class="audio-row">
+          <div class="audio-row audio-row-volume">
             <label for="volume" class="audio-label">Volume</label>
-            <input id="volume" type="range" min="0" max="100" value="20" style="--pct:20%" aria-valuemin="0" aria-valuemax="100" aria-valuenow="20" aria-label="Volume">
+            <div class="volume-wrap">
+              <input id="volume" type="range" min="0" max="100" value="20" style="--pct:20%" aria-valuemin="0" aria-valuemax="100" aria-valuenow="20" aria-label="Volume">
+              <button type="button" class="ghost-button btn-sm" id="muteToggle" aria-label="Mute" aria-pressed="false">Mute</button>
+            </div>
             <output class="audio-value" id="volumeValue" for="volume">20%</output>
           </div>
         </div>
@@ -113,6 +124,25 @@
     </details>
 
 
+  </section>
+
+  <section class="page page-library" id="libraryPage" hidden aria-label="Music library">
+    <div class="section-top">
+      <h1 class="section-title">Library</h1>
+    </div>
+    <p class="section-description">Browse your Plex music library and play on the selected output.</p>
+    <div class="library-toolbar">
+      <label class="sr-only" for="librarySearch">Search library</label>
+      <input id="librarySearch" class="field-select" type="search" placeholder="Search artists, albums, or tracks…" autocomplete="off">
+      <div class="library-kind-tabs" role="tablist" aria-label="Browse by">
+        <button type="button" class="settings-tab library-kind-tab" role="tab" id="libraryKindArtists" data-library-kind="artists" aria-selected="true">Artists</button>
+        <button type="button" class="settings-tab library-kind-tab" role="tab" id="libraryKindAlbums" data-library-kind="albums" aria-selected="false">Albums</button>
+        <button type="button" class="settings-tab library-kind-tab" role="tab" id="libraryKindTracks" data-library-kind="tracks" aria-selected="false">Tracks</button>
+      </div>
+    </div>
+    <p id="libraryBreadcrumb" class="conn-meta" aria-live="polite"></p>
+    <p id="libraryStatus" class="conn-meta" role="status" aria-live="polite">Loading…</p>
+    <ul class="library-list" id="libraryList" aria-live="polite"></ul>
   </section>
 
   <section class="page page-dj" id="djPage" hidden aria-label="Smart DJ">
@@ -154,12 +184,12 @@
     <section class="rule" aria-labelledby="discoverMixesHeading">
       <h2 id="discoverMixesHeading" class="section-title">Discover mixes</h2>
       <p class="section-description">Preview a mix from your local index. Missing tags may limit results.</p>
-      <form id="mixGenerateForm">
+      <form id="mixGenerateForm" class="form-grid">
         <label class="field-label" for="mixMode">Mix type</label>
         <select id="mixMode" class="field-select"><option value="artist">Artist radio</option><option value="decade">Decade mix</option><option value="genre">Genre mix</option><option value="mood">Mood mix</option><option value="deep_cuts">Deep cuts</option></select>
         <label class="field-label" for="mixPrompt">Artist, decade, genre, or mood</label>
         <input id="mixPrompt" class="field-select" maxlength="300" required placeholder="e.g. jazz or 1990s">
-        <label><input id="mixUseAi" type="checkbox"> Use AI-assisted selection</label>
+        <label class="checkbox-row"><input id="mixUseAi" type="checkbox"><span>Use AI-assisted selection</span></label>
         <div class="conn-actions"><button type="submit" class="accent-button">Generate preview</button></div>
       </form>
       <p id="mixFeedback" class="conn-meta" role="status" aria-live="polite"></p>
@@ -180,7 +210,7 @@
 
   <section class="page page-scenes" id="scenesPage" hidden aria-label="Voice Scenes">
     <div class="section-top">
-      <h2 class="section-title">Voice Scenes</h2>
+      <h1 class="section-title">Voice Scenes</h1>
       <button type="button" class="plain-button" id="scenesRefresh">
         <svg class="icon sm" aria-hidden="true"><use href="#refresh-icon"/></svg>
         <span>Refresh</span>
@@ -190,7 +220,7 @@
     <div id="scenesVoicePhrase" class="conn-card"></div>
     <div class="conn-card" id="scenesBuiltinPanel">
       <h3 class="conn-title">Built-in templates</h3>
-      <label class="mode-item"><input type="checkbox" id="scenesGlobalEnable"><span>Enable built-in Voice Scenes</span></label>
+      <label class="checkbox-row"><input type="checkbox" id="scenesGlobalEnable" role="switch"><span>Enable built-in Voice Scenes</span></label>
       <label class="field-label" for="scenesDefaultDest">Default speaker</label>
       <select id="scenesDefaultDest" class="field-select"></select>
       <label class="field-label" for="scenesDefaultPolicy">Default playback policy</label>
@@ -198,7 +228,7 @@
         <option value="idle_only">Idle only</option>
         <option value="idle_or_plex_owned">Allow replacing bridge Plex playback</option>
       </select>
-      <label class="mode-item"><input type="checkbox" id="scenesDefaultDryRun" checked><span>Default dry-run (no Cast playback)</span></label>
+      <label class="checkbox-row"><input type="checkbox" id="scenesDefaultDryRun" role="switch" checked><span>Default dry-run (no Cast playback)</span></label>
       <div class="conn-actions"><button type="button" class="accent-button" id="scenesSaveGlobal">Save defaults</button></div>
     </div>
     <p id="scenesSyncMeta" class="conn-meta" aria-live="polite"></p>
@@ -212,8 +242,10 @@
       <label class="field-label" for="scenesCustomType">Selection</label>
       <select id="scenesCustomType" class="field-select">
         <option value="library_shuffle">Library shuffle</option>
-        <option value="preferred_artist">Preferred artist (set params in API)</option>
+        <option value="preferred_artist">Preferred artist</option>
       </select>
+      <label class="field-label" for="scenesCustomArtist">Preferred artist</label>
+      <input id="scenesCustomArtist" class="field-select" maxlength="160" placeholder="Artist name" hidden>
       <div class="conn-actions"><button type="button" class="accent-button" id="scenesCustomCreate">Create custom scene</button></div>
       <div id="scenesCustomList"></div>
     </section>
@@ -222,7 +254,7 @@
     <section class="page page-speakers" id="speakersPage" aria-label="Speakers" hidden>
     <section class="speaker-settings" id="speakers" aria-labelledby="speakerHeading">
       <div class="section-top">
-        <h2 id="speakerHeading" class="section-title">Speakers</h2>
+        <h1 id="speakerHeading" class="section-title">Speakers</h1>
         <button type="button" class="plain-button" id="scanButton">
           <svg class="icon sm" aria-hidden="true"><use href="#refresh-icon"/></svg>
           <span id="scanButtonLabel">Refresh speakers</span>
@@ -240,19 +272,19 @@
   <section class="page page-settings" id="settingsPage" hidden aria-label="Settings">
     <div class="settings-head">
       <span class="label">Settings</span>
-      <h1>Connections</h1>
+      <h1 id="settingsPageTitle">Connections</h1>
       <p>Manage connections and playback settings.</p>
     </div>
 
-    <nav class="settings-tabs" aria-label="Settings sections">
-      <button type="button" class="settings-tab" data-settings-tab="connections" aria-current="true">Connections</button>
-      <button type="button" class="settings-tab" data-settings-tab="playback">Playback</button>
-      <button type="button" class="settings-tab" data-settings-tab="library">Library</button>
-      <button type="button" class="settings-tab" data-settings-tab="diagnostics">Diagnostics</button>
-      <button type="button" class="settings-tab" data-settings-tab="backup">Backup</button>
+    <nav class="settings-tabs" role="tablist" aria-label="Settings sections">
+      <button type="button" class="settings-tab" role="tab" data-settings-tab="connections" id="settingsTabConnections" aria-controls="settingsPanelConnections" aria-selected="true" aria-current="true" tabindex="0">Connections</button>
+      <button type="button" class="settings-tab" role="tab" data-settings-tab="playback" id="settingsTabPlayback" aria-controls="settingsPanelPlayback" aria-selected="false" tabindex="-1">Playback</button>
+      <button type="button" class="settings-tab" role="tab" data-settings-tab="library" id="settingsTabLibrary" aria-controls="settingsPanelLibrary" aria-selected="false" tabindex="-1">Library</button>
+      <button type="button" class="settings-tab" role="tab" data-settings-tab="diagnostics" id="settingsTabDiagnostics" aria-controls="settingsPanelDiagnostics" aria-selected="false" tabindex="-1">Diagnostics</button>
+      <button type="button" class="settings-tab" role="tab" data-settings-tab="backup" id="settingsTabBackup" aria-controls="settingsPanelBackup" aria-selected="false" tabindex="-1">Backup</button>
     </nav>
 
-    <div class="settings-panel" data-settings-panel="connections">
+    <div class="settings-panel" role="tabpanel" data-settings-panel="connections" id="settingsPanelConnections" aria-labelledby="settingsTabConnections">
     <div class="conn-card">
       <div class="conn-row">
         <div>
@@ -358,7 +390,7 @@
 
     </div> <!-- connections panel -->
 
-    <div class="settings-panel" data-settings-panel="playback" hidden>
+    <div class="settings-panel" role="tabpanel" data-settings-panel="playback" id="settingsPanelPlayback" aria-labelledby="settingsTabPlayback" hidden>
       <div class="conn-card">
         <h2 class="conn-title">Playback volume</h2>
         <p class="conn-meta">Each Cast session starts at the default level. When playback ends, the bridge restores that speaker's previous volume.</p>
@@ -383,11 +415,11 @@
     </div>
 
 
-    <div class="settings-panel" data-settings-panel="library" hidden>
-      <div class="conn-card">
+    <div class="settings-panel" role="tabpanel" data-settings-panel="library" id="settingsPanelLibrary" aria-labelledby="settingsTabLibrary" hidden>
+      <div class="conn-card form-grid">
         <h2 class="conn-title">Music library index</h2>
         <p class="conn-meta">Optional local index for future discovery and mixes. Scans read your Plex metadata; existing DJ playback works without it.</p>
-        <label><input type="checkbox" id="indexEnabled"> Background library indexing</label>
+        <label class="checkbox-row"><input type="checkbox" id="indexEnabled"><span>Background library indexing</span></label>
         <div class="field-wrap">
           <label class="field-label" for="indexSchedule">Scan schedule</label>
           <select id="indexSchedule" class="field-select"><option value="manual">Manual only</option><option value="daily">Daily</option><option value="weekly">Weekly</option></select>
@@ -395,12 +427,12 @@
         <div class="conn-actions"><button type="button" class="accent-button" id="indexSave">Save index settings</button><button type="button" class="ghost-button" id="indexStart">Index now</button><button type="button" class="ghost-button" id="indexCancel">Cancel scan</button></div>
         <p id="indexStatus" class="conn-meta" role="status" aria-live="polite">Loading…</p>
         <p id="indexQuality" class="conn-meta"></p>
-        <label><input type="checkbox" id="aiMixEnabled"> AI-assisted mix generation</label>
+        <label class="checkbox-row"><input type="checkbox" id="aiMixEnabled"><span>AI-assisted mix generation</span></label>
         <p class="conn-meta">Optional: send a small selection of music metadata to Gemini when you request an AI mix. Indexing alone sends nothing to Gemini.</p>
       </div>
     </div>
 
-    <div class="settings-panel" data-settings-panel="diagnostics" hidden>
+    <div class="settings-panel" role="tabpanel" data-settings-panel="diagnostics" id="settingsPanelDiagnostics" aria-labelledby="settingsTabDiagnostics" hidden>
       <div class="conn-card">
         <h2 class="conn-title">Diagnostics</h2>
         <p class="conn-meta">Plain-language connection health. Expand for technical detail.</p>
@@ -419,7 +451,7 @@
       </div>
     </div>
 
-    <div class="settings-panel" data-settings-panel="backup" hidden>
+    <div class="settings-panel" role="tabpanel" data-settings-panel="backup" id="settingsPanelBackup" aria-labelledby="settingsTabBackup" hidden>
       <div class="conn-card">
         <h2 class="conn-title">Backup &amp; restore</h2>
         <p class="conn-meta">Non-secret setup export. Tokens and service-account keys are excluded.</p>
@@ -447,6 +479,21 @@
 </div>
 
 <div class="feedback" id="feedback" role="status" aria-live="polite"></div>
+
+<aside class="mini-player" id="miniPlayer" hidden aria-label="Now playing">
+  <a href="#player" class="mini-player-main">
+    <img class="mini-player-art" id="miniPlayerArt" alt="" width="40" height="40" hidden>
+    <span class="mini-player-placeholder" id="miniPlayerArtPlaceholder" aria-hidden="true"></span>
+    <span class="mini-player-meta">
+      <span class="mini-player-title" id="miniPlayerTitle">Nothing playing</span>
+      <span class="mini-player-sub" id="miniPlayerSub">No output</span>
+    </span>
+  </a>
+  <div class="mini-player-controls">
+    <button type="button" class="ctrl mini-ctrl" id="miniPauseResume" aria-label="Play or pause"><svg class="icon sm" id="miniPauseResumeIcon" aria-hidden="true"><use href="#play-icon"/></svg></button>
+    <button type="button" class="ctrl mini-ctrl" id="miniNextTrack" aria-label="Next track"><svg class="icon sm" aria-hidden="true"><use href="#next-icon"/></svg></button>
+  </div>
+</aside>
 
 <script type="module" src="/static/dashboard/app.js"></script>
 </body>
