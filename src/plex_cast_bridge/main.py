@@ -171,6 +171,8 @@ async def lifespan(app: FastAPI):
             discovered = await run_in_threadpool(app.state.cast.discover)
             await run_in_threadpool(_persist_discovered_speakers_to_catalog, discovered, app.state.cast)
             log.info("Startup LAN scan discovered %d Cast targets", len(discovered))
+            await asyncio.sleep(3)
+            await run_in_threadpool(app.state.cast.discover)
         except Exception as exc:
             log.warning("Initial speaker discovery warning: %s", exc)
 

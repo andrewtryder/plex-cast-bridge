@@ -169,12 +169,15 @@ class CastGroupState:
                     self._stable_census_count = 1
                 self.census_at = time.monotonic()
                 self.census_complete = self._stable_census_count >= 2
-            else:
+            elif complete:
+                # Completed scan with zero inventory is not proof of no Cast Groups.
                 self._stable_census_count = 0
                 self._inventory_signature = None
                 self.census_complete = False
                 self.census_at = None
-            if self.controllers and self._refresh_thread is None:
+            # Incomplete scans leave the previous census snapshot in place (classify
+            # may return unknown once stale; controllers and memberships stay intact).
+            if (self.controllers or self.census_complete) and self._refresh_thread is None:
                 self._refresh_thread = threading.Thread(
                     target=self._refresh_loop,
                     name="cast-group-status-refresh",
@@ -182,10 +185,21 @@ class CastGroupState:
                 )
                 self._refresh_thread.start()
 
+    def _touch_zero_group_census(self) -> None:
+        """Extend a confirmed no-group census while periodic discovery has not rerun."""
+        with self.lock:
+            if self.census_complete and not self.groups and self.census_at is not None:
+                self.census_at = time.monotonic()
+
     def _refresh_loop(self):
         while not self._refresh_stop.wait(GROUP_REFRESH_INTERVAL):
             with self.lock:
                 controllers = list(self.controllers.values())
+                census_complete = self.census_complete
+                has_groups = bool(self.groups)
+            if not controllers and census_complete and not has_groups:
+                self._touch_zero_group_census()
+                continue
             for controller in controllers:
                 try:
                     controller.refresh()

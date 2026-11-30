@@ -30,6 +30,7 @@ You don't need Home Assistant, a separate music streaming subscription, or a Goo
 - **Create your own radio stations** — use optional Gemini-powered Smart DJ features to build artist radio and mood-based mixes from your music library.
 - **Save your favorite mixes** — enable the optional music library index to create and save mixes.
 - **Add Google Home voice controls** — optionally link your speakers to Google Home for supported voice commands.
+- **Voice Scenes (optional)** — name and sync Plex presets as Google Home Scenes; [guide](docs/voice-scenes.md).
 
 ## What do I need?
 

@@ -77,6 +77,7 @@ class _FakeCastSpeaker:
         self.active_media_session_id = None
         self.armed = False
         self.replacements = []
+        self.cast_group_state = SimpleNamespace(classify=lambda _u: "clear", groups={})
         self.cast = SimpleNamespace(
             uuid="11111111-0000-0000-0000-000000000001",
             socket_client=SimpleNamespace(
@@ -433,6 +434,10 @@ def test_scene_routes_crud_test_and_sync_suppression(monkeypatch, tmp_path):
     time.sleep(0.01)
 
 
+def _clear_group_state():
+    return SimpleNamespace(classify=lambda _u: "clear", groups={})
+
+
 def _backdrop_speaker(
     *,
     app_id: str | None = BACKDROP_APP_ID,
@@ -440,6 +445,8 @@ def _backdrop_speaker(
     has_media_ns: bool = False,
     group_state=None,
 ):
+    if group_state is None:
+        group_state = _clear_group_state()
     namespaces = [{"name": "urn:x-cast:com.google.cast.sse"}]
     if has_media_ns:
         namespaces.append({"name": MEDIA_NAMESPACE})
@@ -503,11 +510,32 @@ def _fake_group_cast(*, connected: bool = True, apps=None, receiver_ok: bool = T
 def test_scene_inspector_accepts_backdrop_idle_and_idle_group_and_blocks_active_apps(monkeypatch, tmp_path):
     # 1. Nest Hub Backdrop (E8C28D3C, isIdleScreen=True, no media ns) + idle Home group -> idle
     idle_group_state = SimpleNamespace(
-        classify=lambda _u: "unknown",
+        classify=lambda _u: "clear",
         groups={"home": _fake_group_cast(connected=True, apps=None)},
     )
     hub = _backdrop_speaker(group_state=idle_group_state)
     assert inspect_scene_cast_session(hub).classification == "idle"
+
+    # 1a. Incomplete group census with no tracked groups -> fail closed (indeterminate)
+    unknown_census = SimpleNamespace(
+        classify=lambda _u: "unknown",
+        groups={},
+    )
+    census_hub = _backdrop_speaker(group_state=unknown_census)
+    assert inspect_scene_cast_session(census_hub).classification == "indeterminate"
+
+    # 1b. Backdrop with stale bridge queue metadata (post-Plex ambient) -> still idle
+    stale_hub = _backdrop_speaker(group_state=idle_group_state)
+    stale_hub.current = object()
+    stale_hub.queue = deque(["t1", "t2"])
+    stale_hub.expected_content_id = "https://plex.invalid/stale"
+    stale_hub.active_media_session_id = 99
+    assert inspect_scene_cast_session(stale_hub).classification == "idle"
+
+    # 1c. Backdrop while a load is in flight -> indeterminate
+    loading_hub = _backdrop_speaker(group_state=idle_group_state)
+    loading_hub.pending_load_generation = 3
+    assert inspect_scene_cast_session(loading_hub).classification == "indeterminate"
 
     # 2. Empty applications list -> idle
     assert inspect_scene_cast_session(_backdrop_speaker(app_id=None)).classification == "idle"
@@ -524,7 +552,7 @@ def test_scene_inspector_accepts_backdrop_idle_and_idle_group_and_blocks_active_
 
     # 5. Active Home Cast Group -> blocked as other_media_active
     active_group_state = SimpleNamespace(
-        classify=lambda _u: "unknown",
+        classify=lambda _u: "active",
         groups={"home": _fake_group_cast(connected=True, apps=[{"appId": "Spotify", "isIdleScreen": False}])},
     )
     assert (
@@ -564,6 +592,9 @@ def test_scene_inspector_accepts_backdrop_idle_and_idle_group_and_blocks_active_
         cast=SimpleNamespace(get_device=lambda _id: hub),
         plex_provider=lambda: fake_plex,
     )
+    hub.current = object()
+    hub.queue = deque(["stale"])
+    hub.expected_content_id = "https://plex.invalid/stale"
     dry_res = executor.execute_pubsub_message(
         {"action": "activate_scene", "scene_id": scene["scene_id"], "device_id": "plex-jukebox:cast-11111111"},
         message_id="msg-bd-dry",

@@ -77,6 +77,18 @@ def test_member_without_group_membership_requires_fresh_group_census():
     assert state.classify(member) == "unknown"
 
 
+def test_incomplete_discovery_preserves_completed_census():
+    state = CastGroupState()
+    member = "10000000-0000-0000-0000-000000000001"
+    state.register_member(member)
+    state.reconcile([], complete=True, inventory_uuids={member})
+    state.reconcile([], complete=True, inventory_uuids={member})
+    assert state.census_complete is True
+    state.reconcile([], complete=False, inventory_uuids=set())
+    assert state.census_complete is True
+    assert state.classify(member) == "clear"
+
+
 def test_group_controller_removal_cleans_state_and_reconnection_is_rediscovered(monkeypatch):
     state = CastGroupState()
 

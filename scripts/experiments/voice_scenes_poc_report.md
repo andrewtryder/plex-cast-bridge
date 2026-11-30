@@ -2,7 +2,14 @@
 
 - **Date:** 29 November 2026 (initial POC 28 November 2026)
 - **Branch:** `exp/google-home-voice-scenes` (branched off `docs/native-voice-discovery-research` at `76c5ac9`, itself branched cleanly from `main` at `eb0c885ce8e1b698f93fc19de32257484c46569b`)
-- **Status:** Offline regression suite verified AND **live operator-approved Cloud Run + Docker hardware trial completed for Gates 1–7 and partial Gate 8** (`Plex Radio` cold start from Nest Hub `Backdrop` idle, active Plex non-interruption, and native in-session stop). External non-Plex app and active Cast Group Gate 8 hardware checks remain open.
+- **Status:** Offline regression suite verified AND **live operator-approved Cloud Run + Docker hardware trial completed for Gates 1–7 and partial Gate 8** (Nest Hub `Backdrop` idle, active Plex non-interruption, native in-session stop, and **direct Scene activation without a Routine**). External non-Plex app and active Cast Group Gate 8 hardware checks remain open.
+
+### Hardware-verified direct Scene activation (30 November 2026)
+
+- **Verified phrase (no Routine):** *"Hey Google, activate Amber Mode."* — Cloud Run `ActivateScene`, Pub/Sub delivery, local scene resolution, and Cast playback from confirmed Backdrop idle.
+- **Routine phrase still works:** *"Hey Google, play plex radio"* via existing Script Editor Routine (`2026-11-30T01:08:53Z`–`01:09:02Z` live playback; `01:25:45Z` active-Plex non-interruption).
+- **Music Scene wording (test target, not yet advertised as verified):** *"Hey Google, activate the Plex Discovery scene."*
+- **Unsupported:** arbitrary spoken artist searches (for example *"play Pink Floyd using Plex"*).
 
 ---
 
@@ -11,7 +18,7 @@
 This proof of concept establishes the architecture and offline implementation for **programmatically managed Google Home Voice Scenes** (`action.devices.types.SCENE` + `action.devices.traits.Scene`) using the existing Cloud Run, Cloud Storage, Firestore, and Pub/Sub infrastructure—without introducing Home Assistant, new GCP resources, custom Cast receivers, or trait spoofing.
 
 > [!IMPORTANT]
-> **Scope boundary:** Google Home `SCENE` support enables voice activation of **user-configured, named music presets** (such as *Plex Radio* or an explicitly configured preferred artist preset) from an idle Nest speaker or display. It does **not** enable arbitrary unspoken or unconfigured spoken artist searches (such as *"Hey Google, play Pink Floyd using Plex"*). See [`docs/native-voice-discovery-research.md`](../../docs/native-voice-discovery-research.md) for the full platform restriction analysis.
+> **Scope boundary:** Google Home `SCENE` support enables voice activation of **user-configured, named music presets** (such as *Plex Radio* or an explicitly configured preferred artist preset) from an idle Nest speaker or display. It does **not** enable arbitrary unspoken or unconfigured spoken artist searches (such as *"Hey Google, play Pink Floyd using Plex"*).
 
 ### What Was Demonstrated Offline
 
@@ -101,10 +108,10 @@ Recommendations are generated locally for user review—**never auto-exposed to 
 
 1. **Zero-dependency / no-index sources (always available when Plex is connected):**
    - **Entire Library Shuffle** (*Plex Radio*): verified non-empty music library.
-   - **Existing Plex Playlists**: audio playlists with `leafCount > 0` (per [`playback-feature-roadmap.md`](../../docs/playback-feature-roadmap.md) #1).
+   - **Existing Plex Playlists**: audio playlists with `leafCount > 0`.
    - **Available Genres / Decades / Artists**: derived from Plex section hubs/tags (`genres`, `decades`, `artists`) with >0 tracks.
    - **Recently Added Music**: `MusicSection.recentlyAdded(libtype=...)` when non-empty.
-   - **Recently / Frequently Played & Favorites**: surfaced **only** when verified available and non-empty for the active server/account (per [`playback-feature-roadmap.md`](../../docs/playback-feature-roadmap.md) #2).
+   - **Recently / Frequently Played & Favorites**: surfaced **only** when verified available and non-empty for the active server/account.
 2. **Optional `music_index.sqlite3` sources (when local index is enabled):**
    - **Existing Saved Mixes** (`mixes.py`).
    - **Underplayed / Deep Cuts & Discovery**: `play_count` ascending where `play_count IS NOT NULL`, plus tag-based discovery mixes.
@@ -166,7 +173,8 @@ automations:
 > [!NOTE]
 > **Phrase Verification Status:**
 > - **Hardware-observed (via Script Editor Routine):** *"Hey Google, play plex radio"* routed reliably from an idle Nest Hub display through `Plex Radio - Master Bedroom` (`ActivateScene`) to audible Plex playback (`2026-11-30T01:08:53Z`–`01:09:02Z`), and *"Hey Google, stop plex radio"* stopped the active Cast session natively (`2026-11-30T01:28:23Z`).
-> - **Still UNVERIFIED on physical hardware:** Direct Scene activation without a Routine (e.g., *"Hey Google, activate Plex Radio"*, *"Hey Google, start Plex Radio"*), room-disambiguated phrases, and Preferred Artist Scene presets.
+> - **Hardware-verified direct Scene (no Routine):** *"Hey Google, activate Amber Mode."*
+> - **Still UNVERIFIED until tested in an approved window:** Generic template phrases without explicit *"scene"* wording, room-disambiguated phrases, and Preferred Artist Scene presets.
 
 ---
 

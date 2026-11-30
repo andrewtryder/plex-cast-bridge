@@ -7,7 +7,6 @@ import hashlib
 import json
 import logging
 import os
-import random
 import secrets
 import threading
 import time
@@ -16,6 +15,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import activity, catalog_store
+from .scene_templates import (
+    BUILTIN_SCENE_TEMPLATES,
+    BUILTIN_TEMPLATE_ORDER,
+    default_params_for_template,
+    resolve_scene_selection,
+    validate_scene_selection,
+)
 from .speaker_registry import (
     find_by_google_home_id,
     is_cast_group,
@@ -30,7 +36,6 @@ from .voice_cold_start import (
     _CallbackResult,
     _fresh_media_response,
     _queue_snapshot,
-    inspect_cast_session,
 )
 
 log = logging.getLogger(__name__)
@@ -39,8 +44,11 @@ BACKDROP_APP_ID = "E8C28D3C"
 SCENE_ID_PREFIX = "plex-scene:"
 DEFAULT_MAX_SYNCED_SCENES = 25
 POC_SELECTION_TYPES = {"library_shuffle", "preferred_artist"}
-SUPPORTED_SAFETY_POLICIES = {"idle_only"}
+SUPPORTED_SAFETY_POLICIES = {"idle_only", "idle_or_plex_owned"}
 LOCAL_ONLY_SCENE_KEYS = {
+    "scene_kind",
+    "template_key",
+    "destination_override",
     "selection_type",
     "selection_params",
     "safety_policy",
@@ -53,8 +61,7 @@ LOCAL_ONLY_SCENE_KEYS = {
 }
 _FORBIDDEN_SCENE_PAYLOAD_KEYS = {"query", "volume", "relative_volume", "mute"}
 _MAX_NAME_LEN = 80
-_MAX_ARTIST_LEN = 160
-_MAX_TRACKS_LIMIT = 50
+_UNSET = object()
 
 
 def default_registry_path() -> Path:
@@ -118,26 +125,33 @@ def _normalize_nicknames(name: str, raw_nicknames: Any) -> list[str]:
 
 
 def _validate_selection(selection_type: Any, selection_params: Any) -> tuple[str, dict[str, Any]]:
-    if selection_type not in POC_SELECTION_TYPES:
-        raise ValueError(f"Unsupported selection_type: {selection_type!r}")
-    if selection_params is None:
-        params: dict[str, Any] = {}
-    elif isinstance(selection_params, dict):
-        params = dict(selection_params)
-    else:
-        raise ValueError("selection_params must be a dictionary")
+    return validate_scene_selection(selection_type, selection_params)
 
-    raw_max = params.get("max_tracks", 25)
-    if isinstance(raw_max, bool) or not isinstance(raw_max, int) or not 1 <= raw_max <= _MAX_TRACKS_LIMIT:
-        raise ValueError(f"max_tracks must be an integer between 1 and {_MAX_TRACKS_LIMIT}")
 
-    if selection_type == "library_shuffle":
-        return selection_type, {"max_tracks": raw_max}
+def _default_builtin_config() -> dict[str, Any]:
+    return {
+        "enabled": False,
+        "default_destination_device_id": None,
+        "default_safety_policy": "idle_only",
+        "default_dry_run": True,
+    }
 
-    artist = str(params.get("artist") or "").strip()
-    if not artist or len(artist) > _MAX_ARTIST_LEN:
-        raise ValueError(f"Preferred artist must be 1-{_MAX_ARTIST_LEN} characters")
-    return selection_type, {"artist": artist, "max_tracks": raw_max}
+
+def _normalize_builtin_config(raw: Any) -> dict[str, Any]:
+    cfg = _default_builtin_config()
+    if not isinstance(raw, dict):
+        return cfg
+    if "enabled" in raw:
+        cfg["enabled"] = bool(raw.get("enabled", False))
+    dest = raw.get("default_destination_device_id")
+    if isinstance(dest, str) and dest.strip():
+        cfg["default_destination_device_id"] = dest.strip()
+    policy = raw.get("default_safety_policy")
+    if isinstance(policy, str) and policy in SUPPORTED_SAFETY_POLICIES:
+        cfg["default_safety_policy"] = policy
+    if "default_dry_run" in raw:
+        cfg["default_dry_run"] = bool(raw.get("default_dry_run", True))
+    return cfg
 
 
 def _validate_destination_speaker(
@@ -199,24 +213,69 @@ class VoiceSceneRegistry:
     def _load_unlocked(self) -> dict[str, Any]:
         target = self.path
         if not target.exists():
-            return {"schema_version": 1, "scenes": []}
+            return {"schema_version": 2, "builtin_config": _default_builtin_config(), "scenes": []}
         data = json.loads(target.read_text(encoding="utf-8"))
         if not isinstance(data, dict) or not isinstance(data.get("scenes"), list):
             raise ValueError("Corrupted voice scene registry")
         seen_ids: set[str] = set()
-        for rec in data["scenes"]:
-            if not isinstance(rec, dict):
+        seen_builtin_keys: set[str] = set()
+        normalized_scenes: list[dict[str, Any]] = []
+        for raw_rec in data["scenes"]:
+            if not isinstance(raw_rec, dict):
                 raise ValueError("Corrupted voice scene record")
-            sid = rec.get("scene_id")
+            sid = raw_rec.get("scene_id")
             if not isinstance(sid, str) or not sid.startswith(SCENE_ID_PREFIX):
                 raise ValueError(f"Invalid scene_id in registry: {sid!r}")
             if sid in seen_ids:
                 raise ValueError(f"Duplicate scene_id in registry: {sid!r}")
             seen_ids.add(sid)
-        return data
+            rec = copy.deepcopy(raw_rec)
+            rec.setdefault("scene_kind", "custom")
+            rec.setdefault("template_key", None)
+            rec.setdefault("destination_override", False)
+            if rec.get("scene_kind") == "builtin" and not rec.get("deleted"):
+                tkey = rec.get("template_key")
+                if tkey not in BUILTIN_SCENE_TEMPLATES:
+                    raise ValueError(f"Invalid builtin template_key in registry: {tkey!r}")
+                if tkey in seen_builtin_keys:
+                    raise ValueError(f"Duplicate active builtin template in registry: {tkey!r}")
+                seen_builtin_keys.add(tkey)
+            normalized_scenes.append(rec)
+        return {
+            "schema_version": max(2, int(data.get("schema_version") or 2)),
+            "builtin_config": _normalize_builtin_config(data.get("builtin_config")),
+            "scenes": normalized_scenes,
+        }
 
     def _save_unlocked(self, data: dict[str, Any]) -> None:
         _atomic_write_json(self.path, data)
+
+    def get_builtin_config(self) -> dict[str, Any]:
+        with self._lock:
+            return copy.deepcopy(self._load_unlocked()["builtin_config"])
+
+    @staticmethod
+    def _effective_enabled(rec: dict[str, Any], builtin_config: dict[str, Any]) -> bool:
+        if not bool(rec.get("enabled", True)):
+            return False
+        if rec.get("scene_kind") == "builtin" and not bool(builtin_config.get("enabled", False)):
+            return False
+        return True
+
+    @staticmethod
+    def _sync_tuple(rec: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            rec.get("name"),
+            list(rec.get("nicknames") or []),
+            rec.get("destination_device_id"),
+            rec.get("room_hint"),
+            bool(rec.get("enabled", True)),
+            bool(rec.get("google_home_visible", False)),
+        )
+
+    @staticmethod
+    def _speaker_room(speaker: dict[str, Any]) -> str | None:
+        return (speaker.get("room_hint") or speaker.get("roomHint") or "").strip() or None
 
     def _check_name_conflicts(
         self,
@@ -249,14 +308,22 @@ class VoiceSceneRegistry:
         if visible_count > self.max_synced_scenes:
             raise ValueError(f"Cannot exceed {self.max_synced_scenes} Google Home synced scenes")
 
-    def list_scenes(self, *, include_deleted: bool = False) -> list[dict[str, Any]]:
+    def list_scenes(
+        self,
+        *,
+        include_deleted: bool = False,
+        kind: str | None = None,
+    ) -> list[dict[str, Any]]:
         with self._lock:
             data = self._load_unlocked()
-            return [
-                copy.deepcopy(rec)
-                for rec in data["scenes"]
-                if include_deleted or not rec.get("deleted")
-            ]
+            out: list[dict[str, Any]] = []
+            for rec in data["scenes"]:
+                if not include_deleted and rec.get("deleted"):
+                    continue
+                if kind is not None and rec.get("scene_kind", "custom") != kind:
+                    continue
+                out.append(copy.deepcopy(rec))
+            return out
 
     def get_scene(self, scene_id: str, *, include_deleted: bool = False) -> dict[str, Any] | None:
         with self._lock:
@@ -292,7 +359,7 @@ class VoiceSceneRegistry:
         resolved_room = (
             room_hint.strip()
             if isinstance(room_hint, str) and room_hint.strip()
-            else (speaker.get("room_hint") or speaker.get("roomHint") or "").strip() or None
+            else self._speaker_room(speaker)
         )
 
         with self._lock:
@@ -305,6 +372,9 @@ class VoiceSceneRegistry:
             now = _utcnow_iso()
             record = {
                 "scene_id": sid,
+                "scene_kind": "custom",
+                "template_key": None,
+                "destination_override": False,
                 "name": clean_name,
                 "nicknames": clean_nicks,
                 "enabled": bool(enabled),
@@ -383,21 +453,18 @@ class VoiceSceneRegistry:
             if room_hint is not None:
                 resolved_room = room_hint.strip() or None
             elif destination_device_id is not None:
-                resolved_room = (speaker.get("room_hint") or speaker.get("roomHint") or "").strip() or None
+                resolved_room = self._speaker_room(speaker)
             else:
                 resolved_room = rec.get("room_hint")
 
-            sync_fields_before = (
-                rec["name"],
-                rec["nicknames"],
-                rec["destination_device_id"],
-                rec.get("room_hint"),
-                rec["enabled"],
-                rec["google_home_visible"],
-            )
+            sync_fields_before = self._sync_tuple(rec)
             rec["name"] = new_name
             rec["nicknames"] = new_nicks
             rec["destination_device_id"] = new_dest
+            if rec.get("scene_kind") == "builtin" and destination_device_id is not None:
+                rec["destination_override"] = (
+                    new_dest != data["builtin_config"].get("default_destination_device_id")
+                )
             rec["room_hint"] = resolved_room
             if enabled is not None:
                 rec["enabled"] = bool(enabled)
@@ -411,14 +478,7 @@ class VoiceSceneRegistry:
                 rec["dry_run"] = bool(dry_run)
             rec["updated_at"] = _utcnow_iso()
 
-            sync_fields_after = (
-                rec["name"],
-                rec["nicknames"],
-                rec["destination_device_id"],
-                rec.get("room_hint"),
-                rec["enabled"],
-                rec["google_home_visible"],
-            )
+            sync_fields_after = self._sync_tuple(rec)
             if not rec["google_home_visible"]:
                 rec["sync_status"] = "not_exposed"
                 rec["last_sync_error"] = None
@@ -432,6 +492,317 @@ class VoiceSceneRegistry:
             data["scenes"] = updated
             self._save_unlocked(data)
             return copy.deepcopy(rec)
+
+    def configure_builtin_templates(
+        self,
+        *,
+        speakers: list[dict[str, Any]],
+        enabled: bool | None = None,
+        default_destination_device_id: Any = _UNSET,
+        default_safety_policy: str | None = None,
+        default_dry_run: bool | None = None,
+        templates: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Idempotently configure global defaults and built-in scene templates."""
+        with self._lock:
+            before_data = self._load_unlocked()
+            data = copy.deepcopy(before_data)
+            cfg = copy.deepcopy(data["builtin_config"])
+            global_enabled_before = bool(cfg.get("enabled", False))
+            old_default_dest = cfg.get("default_destination_device_id")
+
+            if enabled is not None:
+                cfg["enabled"] = bool(enabled)
+            if default_safety_policy is not None:
+                if default_safety_policy not in SUPPORTED_SAFETY_POLICIES:
+                    raise ValueError(f"Unsupported safety_policy: {default_safety_policy!r}")
+                cfg["default_safety_policy"] = default_safety_policy
+            if default_dry_run is not None:
+                cfg["default_dry_run"] = bool(default_dry_run)
+
+            default_speaker_obj: dict[str, Any] | None = None
+            if default_destination_device_id is not _UNSET:
+                if default_destination_device_id is None:
+                    cfg["default_destination_device_id"] = None
+                else:
+                    default_speaker_obj = _validate_destination_speaker(
+                        speakers, str(default_destination_device_id)
+                    )
+                    cfg["default_destination_device_id"] = str(default_destination_device_id).strip()
+            elif cfg.get("default_destination_device_id"):
+                try:
+                    default_speaker_obj = _validate_destination_speaker(
+                        speakers, str(cfg["default_destination_device_id"])
+                    )
+                except ValueError:
+                    default_speaker_obj = None
+
+            scenes = copy.deepcopy(data["scenes"])
+            now = _utcnow_iso()
+            existing_ids = {rec["scene_id"] for rec in scenes}
+            by_template: dict[str, int] = {
+                rec["template_key"]: i
+                for i, rec in enumerate(scenes)
+                if rec.get("scene_kind") == "builtin" and not rec.get("deleted")
+            }
+
+            # Propagate default destination updates to non-overridden built-in scenes.
+            new_default_dest = cfg.get("default_destination_device_id")
+            if new_default_dest and new_default_dest != old_default_dest and default_speaker_obj is not None:
+                for idx in by_template.values():
+                    rec = scenes[idx]
+                    if rec.get("destination_override"):
+                        continue
+                    old_sync = self._sync_tuple(rec)
+                    rec["destination_device_id"] = new_default_dest
+                    rec["room_hint"] = self._speaker_room(default_speaker_obj)
+                    if self._sync_tuple(rec) != old_sync:
+                        rec["updated_at"] = now
+                        if rec.get("google_home_visible"):
+                            rec["sync_status"] = "pending"
+                            rec["last_sync_error"] = None
+
+            for tkey, raw_patch in (templates or {}).items():
+                if tkey not in BUILTIN_SCENE_TEMPLATES:
+                    raise ValueError(f"Unknown built-in scene template: {tkey!r}")
+                if not isinstance(raw_patch, dict):
+                    raise ValueError(f"Template configuration for {tkey!r} must be an object")
+                tpl = BUILTIN_SCENE_TEMPLATES[tkey]
+                idx = by_template.get(tkey)
+
+                if idx is None:
+                    if not raw_patch.get("enabled", False):
+                        continue
+                    dest_override = bool(raw_patch.get("destination_device_id"))
+                    dest_id = (
+                        str(raw_patch["destination_device_id"]).strip()
+                        if dest_override
+                        else (cfg.get("default_destination_device_id") or "")
+                    )
+                    speaker = _validate_destination_speaker(speakers, dest_id)
+                    raw_name = raw_patch.get("name") if raw_patch.get("name") is not None else tpl["default_name"]
+                    clean_name = _validate_name(raw_name)
+                    clean_nicks = _normalize_nicknames(clean_name, raw_patch.get("nicknames"))
+                    merged_params = default_params_for_template(tkey)
+                    if raw_patch.get("selection_params") is not None:
+                        if not isinstance(raw_patch["selection_params"], dict):
+                            raise ValueError("selection_params must be a dictionary")
+                        merged_params.update(raw_patch["selection_params"])
+                    sel_type, sel_params = _validate_selection(tpl["selection_type"], merged_params)
+                    policy = (
+                        raw_patch.get("safety_policy")
+                        if raw_patch.get("safety_policy") is not None
+                        else cfg["default_safety_policy"]
+                    )
+                    if policy not in SUPPORTED_SAFETY_POLICIES:
+                        raise ValueError(f"Unsupported safety_policy: {policy!r}")
+                    dry_run = (
+                        bool(raw_patch["dry_run"])
+                        if raw_patch.get("dry_run") is not None
+                        else bool(cfg["default_dry_run"])
+                    )
+                    gh_visible = (
+                        bool(raw_patch["google_home_visible"])
+                        if raw_patch.get("google_home_visible") is not None
+                        else True
+                    )
+                    room_val = raw_patch.get("room_hint")
+                    resolved_room = (
+                        room_val.strip()
+                        if isinstance(room_val, str) and room_val.strip()
+                        else self._speaker_room(speaker)
+                    )
+                    sid = new_scene_id()
+                    while sid in existing_ids:
+                        sid = new_scene_id()
+                    existing_ids.add(sid)
+                    record = {
+                        "scene_id": sid,
+                        "scene_kind": "builtin",
+                        "template_key": tkey,
+                        "destination_override": dest_override,
+                        "name": clean_name,
+                        "nicknames": clean_nicks,
+                        "enabled": True,
+                        "google_home_visible": gh_visible,
+                        "destination_device_id": dest_id,
+                        "room_hint": resolved_room,
+                        "selection_type": sel_type,
+                        "selection_params": sel_params,
+                        "safety_policy": policy,
+                        "dry_run": dry_run,
+                        "created_at": now,
+                        "updated_at": now,
+                        "deleted": False,
+                        "sync_status": "pending" if gh_visible else "not_exposed",
+                        "last_sync_error": None,
+                        "last_synced_fingerprint": None,
+                    }
+                    scenes.append(record)
+                    by_template[tkey] = len(scenes) - 1
+                else:
+                    rec = scenes[idx]
+                    rec_before = copy.deepcopy(rec)
+                    sync_before = self._sync_tuple(rec)
+
+                    new_name = (
+                        _validate_name(raw_patch["name"])
+                        if raw_patch.get("name") is not None
+                        else rec["name"]
+                    )
+                    if "nicknames" in raw_patch and raw_patch["nicknames"] is not None:
+                        new_nicks = _normalize_nicknames(new_name, raw_patch["nicknames"])
+                    elif raw_patch.get("name") is not None:
+                        kept = [
+                            n
+                            for n in rec.get("nicknames", [])
+                            if _norm(n) != _norm(rec["name"])
+                        ]
+                        new_nicks = _normalize_nicknames(new_name, [new_name, *kept])
+                    else:
+                        new_nicks = _normalize_nicknames(new_name, rec.get("nicknames"))
+
+                    clear_override = bool(raw_patch.get("use_default_destination")) or (
+                        "destination_device_id" in raw_patch and raw_patch["destination_device_id"] is None
+                    )
+                    if clear_override:
+                        new_dest = cfg.get("default_destination_device_id") or ""
+                        dest_override = False
+                    elif raw_patch.get("destination_device_id") is not None:
+                        new_dest = str(raw_patch["destination_device_id"]).strip()
+                        dest_override = True
+                    else:
+                        new_dest = rec["destination_device_id"]
+                        dest_override = bool(rec.get("destination_override", False))
+
+                    speaker = _validate_destination_speaker(speakers, new_dest)
+                    dest_changed = new_dest != rec["destination_device_id"]
+
+                    if "room_hint" in raw_patch:
+                        room_val = raw_patch["room_hint"]
+                        resolved_room = (
+                            room_val.strip() if isinstance(room_val, str) and room_val.strip() else None
+                        )
+                    elif dest_changed:
+                        resolved_room = self._speaker_room(speaker)
+                    else:
+                        resolved_room = rec.get("room_hint")
+
+                    if raw_patch.get("selection_params") is not None:
+                        if not isinstance(raw_patch["selection_params"], dict):
+                            raise ValueError("selection_params must be a dictionary")
+                        merged_params = dict(rec.get("selection_params") or {})
+                        merged_params.update(raw_patch["selection_params"])
+                        _, sel_params = _validate_selection(tpl["selection_type"], merged_params)
+                    else:
+                        sel_params = rec["selection_params"]
+
+                    policy = rec.get("safety_policy", "idle_only")
+                    if raw_patch.get("safety_policy") is not None:
+                        policy = raw_patch["safety_policy"]
+                        if policy not in SUPPORTED_SAFETY_POLICIES:
+                            raise ValueError(f"Unsupported safety_policy: {policy!r}")
+
+                    rec["name"] = new_name
+                    rec["nicknames"] = new_nicks
+                    rec["destination_device_id"] = new_dest
+                    rec["destination_override"] = dest_override
+                    rec["room_hint"] = resolved_room
+                    rec["selection_params"] = sel_params
+                    rec["safety_policy"] = policy
+                    if raw_patch.get("enabled") is not None:
+                        rec["enabled"] = bool(raw_patch["enabled"])
+                    if raw_patch.get("google_home_visible") is not None:
+                        rec["google_home_visible"] = bool(raw_patch["google_home_visible"])
+                    if raw_patch.get("dry_run") is not None:
+                        rec["dry_run"] = bool(raw_patch["dry_run"])
+
+                    if rec != rec_before:
+                        rec["updated_at"] = now
+                    sync_after = self._sync_tuple(rec)
+                    if not rec["google_home_visible"]:
+                        rec["sync_status"] = "not_exposed"
+                        rec["last_sync_error"] = None
+                    elif sync_after != sync_before:
+                        rec["sync_status"] = "pending"
+                        rec["last_sync_error"] = None
+
+            # Global built-in enablement toggle marks visible built-in scenes pending sync.
+            if bool(cfg.get("enabled", False)) != global_enabled_before:
+                for rec in scenes:
+                    if (
+                        rec.get("scene_kind") == "builtin"
+                        and not rec.get("deleted")
+                        and rec.get("google_home_visible")
+                    ):
+                        rec["sync_status"] = "pending"
+                        rec["last_sync_error"] = None
+                        rec["updated_at"] = now
+
+            # Validate global uniqueness & sync cap atomically across ALL active scenes.
+            for rec in scenes:
+                if rec.get("deleted"):
+                    continue
+                self._check_name_conflicts(
+                    scenes,
+                    speakers,
+                    list(rec.get("nicknames") or [rec["name"]]),
+                    exclude_scene_id=rec["scene_id"],
+                )
+            self._check_sync_cap(scenes)
+
+            data["builtin_config"] = cfg
+            data["scenes"] = scenes
+            changed = data != before_data
+            if changed:
+                self._save_unlocked(data)
+
+            builtin_scenes = {
+                rec["template_key"]: copy.deepcopy(rec)
+                for rec in scenes
+                if rec.get("scene_kind") == "builtin" and not rec.get("deleted")
+            }
+            ordered = [
+                builtin_scenes[key] for key in BUILTIN_TEMPLATE_ORDER if key in builtin_scenes
+            ]
+            return {
+                "builtin_config": copy.deepcopy(cfg),
+                "scenes": ordered,
+                "changed": changed,
+            }
+
+    def mark_sync_result(
+        self,
+        speakers: list[dict[str, Any]],
+        *,
+        status: str,
+        error: str | None = None,
+    ) -> None:
+        """Record the latest cloud catalog sync outcome on exposed scenes."""
+        if status not in {"succeeded", "failed"}:
+            return
+        with self._lock:
+            if not self.path.exists():
+                return
+            data = self._load_unlocked()
+            changed = False
+            for rec in data["scenes"]:
+                if rec.get("deleted") or not rec.get("google_home_visible"):
+                    continue
+                spk = find_by_google_home_id(speakers, rec.get("destination_device_id"))
+                if spk is None or spk.get("removed") or not is_google_home_exposed(spk):
+                    continue
+                target_status = "synced" if status == "succeeded" else "failed"
+                target_error = None if status == "succeeded" else error
+                if (
+                    rec.get("sync_status") != target_status
+                    or rec.get("last_sync_error") != target_error
+                ):
+                    rec["sync_status"] = target_status
+                    rec["last_sync_error"] = target_error
+                    changed = True
+            if changed:
+                self._save_unlocked(data)
 
     def delete_scene(self, scene_id: str) -> dict[str, Any]:
         with self._lock:
@@ -467,6 +838,9 @@ class VoiceSceneRegistry:
 
     def sync_fingerprint(self, speakers: list[dict[str, Any]]) -> str:
         """Hash only Google Home SYNC-relevant fields; empty string when no visible scenes."""
+        with self._lock:
+            data = self._load_unlocked()
+        builtin_config = data["builtin_config"]
         visible = self._visible_rows(speakers)
         if not visible:
             return ""
@@ -478,7 +852,7 @@ class VoiceSceneRegistry:
                 "destination_device_id": rec["destination_device_id"],
                 "speaker_name": speaker_playback_target(spk) or "",
                 "room_hint": rec.get("room_hint") or "",
-                "enabled": bool(rec.get("enabled", True)),
+                "enabled": self._effective_enabled(rec, builtin_config),
             }
             for rec, spk in visible
         ]
@@ -488,6 +862,9 @@ class VoiceSceneRegistry:
 
     def build_sanitized_cloud_scenes(self, speakers: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Project only public/opaque Google Home SYNC metadata; keep selection rules local."""
+        with self._lock:
+            data = self._load_unlocked()
+        builtin_config = data["builtin_config"]
         return [
             {
                 "id": rec["scene_id"],
@@ -496,7 +873,7 @@ class VoiceSceneRegistry:
                 "room_hint": rec.get("room_hint"),
                 "destination_device_id": rec["destination_device_id"],
                 "speaker_name": speaker_playback_target(spk),
-                "enabled": bool(rec.get("enabled", True)),
+                "enabled": self._effective_enabled(rec, builtin_config),
                 "google_home_visible": True,
                 "deleted": False,
                 "scene_reversible": False,
@@ -527,25 +904,21 @@ def validate_scene_pubsub_message(data: Any) -> dict[str, Any]:
     }
 
 
-def _resolve_scene_tracks(plex: Any, scene: dict[str, Any]) -> list[Any]:
-    sel_type = scene.get("selection_type")
-    params = scene.get("selection_params") or {}
-    max_tracks = int(params.get("max_tracks") or 25)
-    if sel_type == "library_shuffle":
-        return list(plex.library.search(libtype="track", sort="random", maxresults=max_tracks))
-    if sel_type == "preferred_artist":
-        artist_name = str(params.get("artist") or "").strip()
-        matches = [
-            artist
-            for artist in getattr(plex, "artists", ())
-            if str(getattr(artist, "title", "")).casefold() == artist_name.casefold()
-        ]
-        if not artist_name or len(matches) != 1:
-            raise ValueError("Preferred artist is missing or ambiguous")
-        tracks = list(matches[0].tracks(maxresults=max_tracks))
-        random.shuffle(tracks)
-        return tracks
-    raise ValueError("Unsupported selection_type")
+def _resolve_scene_tracks(
+    plex: Any,
+    scene: dict[str, Any],
+    *,
+    gemini_api_key: str | None = None,
+) -> list[Any]:
+    res = resolve_scene_selection(
+        plex,
+        scene.get("selection_type", ""),
+        scene.get("selection_params") or {},
+        gemini_api_key=gemini_api_key,
+    )
+    if not res.available:
+        raise ValueError(res.reason or "Scene selection unavailable")
+    return list(res.tracks)
 
 
 def _parse_scene_receiver_response(result: _CallbackResult) -> dict[str, Any] | None:
@@ -601,87 +974,14 @@ def _parse_scene_receiver_response(result: _CallbackResult) -> dict[str, Any] | 
     }
 
 
-def _check_single_group_fresh(group_cast: Any, deadline: float) -> str:
-    socket_client = getattr(group_cast, "socket_client", None)
-    if socket_client is None or not getattr(socket_client, "is_connected", False):
+def _member_group_classification(group_state: Any, member_uuid: Any) -> str:
+    """Use maintained Cast Group census; empty registry alone never means clear."""
+    if group_state is None:
         return "unknown"
-    receiver_ctrl = getattr(socket_client, "receiver_controller", None)
-    if receiver_ctrl is None:
-        return "unknown"
-    recv_result = _CallbackResult(threading.Event())
-    media_result = _CallbackResult(threading.Event())
     try:
-        receiver_ctrl.update_status(callback_function=recv_result.callback)
-        namespaces = getattr(socket_client, "app_namespaces", ()) or ()
-        check_media = MEDIA_NAMESPACE in namespaces
-        if check_media:
-            group_cast.media_controller.update_status(callback_function=media_result.callback)
+        return group_state.classify(member_uuid)
     except Exception:
         return "unknown"
-
-    recv_result.event.wait(max(0.0, deadline - time.monotonic()))
-    if check_media:
-        media_result.event.wait(max(0.0, deadline - time.monotonic()))
-    if not getattr(socket_client, "is_connected", False):
-        return "unknown"
-
-    parsed = _parse_scene_receiver_response(recv_result)
-    if parsed is None:
-        return "unknown"
-    if parsed["app_id"] is not None and not parsed["is_idle_screen"]:
-        if parsed["app_id"] != DEFAULT_MEDIA_RECEIVER_APP_ID or parsed["standby"] is not True:
-            return "active"
-    if check_media:
-        media = _fresh_media_response(media_result)
-        if media is None:
-            return "unknown"
-        if media["session_id"] is not None or media["player_state"] in {"PLAYING", "PAUSED", "BUFFERING"}:
-            return "active"
-    return "clear"
-
-
-def _check_groups_fresh(group_state: Any, member_uuid: Any, deadline: float) -> str:
-    if group_state is None:
-        return "clear"
-    cached = group_state.classify(member_uuid)
-    if cached in {"active", "clear"}:
-        return cached
-    groups = getattr(group_state, "groups", None)
-    if not isinstance(groups, dict) or not groups:
-        return "unknown"
-    for group_cast in list(groups.values()):
-        status = _check_single_group_fresh(group_cast, deadline)
-        if status != "clear":
-            return status
-    return "clear"
-
-
-def _lock_check_groups(group_state: Any, member_uuid: Any) -> str:
-    if group_state is None:
-        return "clear"
-    cached = group_state.classify(member_uuid)
-    if cached in {"active", "clear"}:
-        return cached
-    groups = getattr(group_state, "groups", None)
-    if not isinstance(groups, dict) or not groups:
-        return "unknown"
-    for group_cast in list(groups.values()):
-        sc = getattr(group_cast, "socket_client", None)
-        if sc is None or not getattr(sc, "is_connected", False):
-            return "unknown"
-        st = getattr(group_cast, "status", None)
-        app_id = getattr(st, "app_id", None)
-        if app_id is not None and app_id not in {BACKDROP_APP_ID, DEFAULT_MEDIA_RECEIVER_APP_ID}:
-            return "active"
-        if app_id == DEFAULT_MEDIA_RECEIVER_APP_ID and getattr(st, "is_stand_by", None) is False:
-            return "active"
-        ms = getattr(getattr(group_cast, "media_controller", None), "status", None)
-        if (
-            getattr(ms, "media_session_id", None) is not None
-            or str(getattr(ms, "player_state", "UNKNOWN")).upper() in {"PLAYING", "PAUSED", "BUFFERING"}
-        ):
-            return "active"
-    return "clear"
 
 
 def inspect_scene_cast_session(speaker, timeout: float = 4.0) -> CastSession:
@@ -709,10 +1009,19 @@ def inspect_scene_cast_session(speaker, timeout: float = 4.0) -> CastSession:
 
     group_state = getattr(speaker, "cast_group_state", None)
     group_uuid = getattr(cast, "uuid", None)
-    group_status = _check_groups_fresh(group_state, group_uuid, deadline)
+    group_status = _member_group_classification(group_state, group_uuid)
+    if group_status == "active":
+        return CastSession(
+            "other_media_active",
+            True,
+            True,
+            False,
+            receiver["app_id"],
+            receiver["standby"],
+        )
     if group_status != "clear":
         return CastSession(
-            "other_media_active" if group_status == "active" else "indeterminate",
+            "indeterminate",
             True,
             True,
             False,
@@ -722,7 +1031,12 @@ def inspect_scene_cast_session(speaker, timeout: float = 4.0) -> CastSession:
 
     queue = _queue_snapshot(speaker)
     if receiver["is_idle_screen"]:
-        classification = "indeterminate" if queue.has_unresolved_queue_state else "idle"
+        # Backdrop (E8C28D3C + isIdleScreen) means no active Cast media app; bridge queue
+        # fields can lag after the Hub returns to ambient — do not treat that as occupied.
+        if queue.pending_load_generation is not None:
+            classification = "indeterminate"
+        else:
+            classification = "idle"
         return CastSession(
             classification=classification,
             connected=True,
@@ -765,52 +1079,105 @@ def inspect_scene_cast_session(speaker, timeout: float = 4.0) -> CastSession:
     if media is None:
         return CastSession("indeterminate", True, True, False)
 
-    if group_state is not None:
-        # Delegate ownership/classification when media status is present.
-        session_id = media["session_id"]
-        player_state = media["player_state"]
-        owns_media = bool(
-            session_id is not None
-            and queue.current
-            and queue.pending_load_generation is None
-            and queue.active_media_session_id is not None
-            and str(queue.active_media_session_id) == str(session_id)
-            and queue.expected_content_id
-            and media["content_id"] == queue.expected_content_id
-        )
-        if session_id is not None:
-            if player_state == "PAUSED":
-                classification = "plex_paused" if owns_media else "other_media_paused"
-            elif player_state in {"PLAYING", "BUFFERING"}:
-                classification = "plex_active" if owns_media else "other_media_active"
-            else:
-                classification = "indeterminate"
-        elif queue.has_unresolved_queue_state:
-            classification = "indeterminate"
-        elif receiver["app_id"] and receiver["app_id"] != DEFAULT_MEDIA_RECEIVER_APP_ID:
-            classification = "other_app_active" if receiver["standby"] is False else "indeterminate"
-        elif receiver["app_id"] == DEFAULT_MEDIA_RECEIVER_APP_ID and receiver["standby"] is True:
-            classification = "idle"
+    session_id = media["session_id"]
+    player_state = media["player_state"]
+    owns_media = bool(
+        session_id is not None
+        and queue.current
+        and queue.pending_load_generation is None
+        and queue.active_media_session_id is not None
+        and str(queue.active_media_session_id) == str(session_id)
+        and queue.expected_content_id
+        and media["content_id"] == queue.expected_content_id
+    )
+    if session_id is not None:
+        if player_state == "PAUSED":
+            classification = "plex_paused" if owns_media else "other_media_paused"
+        elif player_state in {"PLAYING", "BUFFERING"}:
+            classification = "plex_active" if owns_media else "other_media_active"
         else:
             classification = "indeterminate"
-        return CastSession(
-            classification=classification,
-            connected=True,
-            receiver_status_received=True,
-            media_status_received=True,
-            receiver_app_id=receiver["app_id"],
-            receiver_is_standby=receiver["standby"],
-            media_session_id=session_id,
-            player_state=player_state,
-            media_content_id=media["content_id"],
-            queue_generation=queue.generation,
-        )
+    elif queue.has_unresolved_queue_state:
+        classification = "indeterminate"
+    elif receiver["app_id"] and receiver["app_id"] != DEFAULT_MEDIA_RECEIVER_APP_ID:
+        classification = "other_app_active" if receiver["standby"] is False else "indeterminate"
+    elif receiver["app_id"] == DEFAULT_MEDIA_RECEIVER_APP_ID and receiver["standby"] is True:
+        classification = "idle"
+    else:
+        classification = "indeterminate"
+    return CastSession(
+        classification=classification,
+        connected=True,
+        receiver_status_received=True,
+        media_status_received=True,
+        receiver_app_id=receiver["app_id"],
+        receiver_is_standby=receiver["standby"],
+        media_session_id=session_id,
+        player_state=player_state,
+        media_content_id=media["content_id"],
+        queue_generation=queue.generation,
+    )
 
-    return inspect_cast_session(speaker, timeout=max(0.1, deadline - time.monotonic()))
+
+def _verify_lock_session_state(
+    speaker: Any,
+    state: CastSession,
+    queue: Any,
+    initial_generation: int | None,
+) -> str | None:
+    """Verify under speaker.lock that no external session or takeover raced selection."""
+    if queue.generation != initial_generation:
+        return "queue_changed"
+
+    media_status = getattr(getattr(speaker, "cast", None), "media_controller", None)
+    media_status = getattr(media_status, "status", None)
+    live_session_id = getattr(media_status, "media_session_id", None)
+    live_player_state = str(getattr(media_status, "player_state", "UNKNOWN")).upper()
+    live_content_id = getattr(media_status, "content_id", None)
+
+    if state.classification == "idle":
+        if queue.pending_load_generation is not None:
+            return "queue_changed"
+        if live_session_id is not None or live_player_state in {"PLAYING", "PAUSED", "BUFFERING"}:
+            return "cast_state_changed"
+    elif state.classification in {"plex_active", "plex_paused"}:
+        if (
+            not queue.current
+            or queue.pending_load_generation is not None
+            or queue.active_media_session_id is None
+            or live_session_id is None
+            or str(live_session_id) != str(queue.active_media_session_id)
+            or str(live_session_id) != str(state.media_session_id)
+            or not queue.expected_content_id
+            or live_content_id != queue.expected_content_id
+            or live_player_state not in {"PLAYING", "PAUSED", "BUFFERING"}
+        ):
+            return "cast_state_changed"
+    else:
+        return "cast_state_changed"
+
+    receiver_status = getattr(speaker.cast, "status", None)
+    if getattr(receiver_status, "app_id", None) != state.receiver_app_id:
+        return "cast_state_changed"
+    if (
+        state.receiver_is_standby is not None
+        and getattr(receiver_status, "is_stand_by", None) is not None
+        and getattr(receiver_status, "is_stand_by", None) != state.receiver_is_standby
+    ):
+        return "cast_state_changed"
+    group_state = getattr(speaker, "cast_group_state", None)
+    if group_state is not None:
+        group_classification = _member_group_classification(
+            group_state,
+            getattr(speaker.cast, "uuid", None),
+        )
+        if group_classification != "clear":
+            return f"group_{group_classification}"
+    return None
 
 
 class VoiceSceneExecutor:
-    """Resolves Voice Scene activations locally with idle-only, group, and dedupe guards."""
+    """Resolves Voice Scene activations locally with safety-policy, group, and dedupe guards."""
 
     def __init__(
         self,
@@ -819,6 +1186,7 @@ class VoiceSceneExecutor:
         plex_provider: Callable[[], Any],
         registry: VoiceSceneRegistry | None = None,
         speakers_provider: Callable[[], list[dict[str, Any]]] | None = None,
+        gemini_api_key_provider: Callable[[], str] | None = None,
         inspector=inspect_scene_cast_session,
         message_deduper: PubSubMessageDeduper | None = None,
         duplicate_window: float = 20.0,
@@ -828,6 +1196,7 @@ class VoiceSceneExecutor:
         self.speakers_provider = speakers_provider or catalog_store.list_speaker_records
         self.cast = cast
         self.plex_provider = plex_provider
+        self.gemini_api_key_provider = gemini_api_key_provider
         self.inspector = inspector
         self.message_deduper = message_deduper or PubSubMessageDeduper()
         self.duplicate_window = duplicate_window
@@ -835,6 +1204,26 @@ class VoiceSceneExecutor:
         self._guard = threading.Lock()
         self._locks: dict[str, threading.Lock] = {}
         self._started: dict[str, float] = {}
+        self._last_scene: dict[str, str] = {}
+
+    def _gemini_api_key(self) -> str:
+        if self.gemini_api_key_provider is None:
+            return ""
+        try:
+            return str(self.gemini_api_key_provider() or "").strip()
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _format_preview_tracks(tracks: list[Any]) -> list[dict[str, Any]]:
+        return [
+            {
+                "title": getattr(t, "title", ""),
+                "artist": getattr(t, "grandparentTitle", ""),
+                "album": getattr(t, "parentTitle", ""),
+            }
+            for t in tracks[:10]
+        ]
 
     def test_selection(self, scene_id: str) -> dict[str, Any]:
         """Resolve a scene's tracks for preview without touching Cast."""
@@ -844,23 +1233,65 @@ class VoiceSceneExecutor:
         plex = self.plex_provider()
         if plex is None:
             raise ValueError("Plex is not connected")
-        tracks = _resolve_scene_tracks(plex, scene)
-        if not tracks:
-            raise ValueError("Scene selection returned no tracks")
+        res = resolve_scene_selection(
+            plex,
+            scene["selection_type"],
+            scene.get("selection_params") or {},
+            gemini_api_key=self._gemini_api_key(),
+        )
+        available = bool(res.available and res.tracks)
         return {
             "scene_id": scene_id,
             "name": scene["name"],
             "selection_type": scene["selection_type"],
             "dry_run": bool(self.force_dry_run or scene.get("dry_run", True)),
-            "track_count": len(tracks),
-            "tracks": [
-                {
-                    "title": getattr(t, "title", ""),
-                    "artist": getattr(t, "grandparentTitle", ""),
-                    "album": getattr(t, "parentTitle", ""),
-                }
-                for t in tracks[:10]
-            ],
+            "available": available,
+            "status": "available" if available else "unavailable",
+            "reason": None if available else (res.reason or "Scene selection returned no tracks"),
+            "source": res.source,
+            "selection_detail": res.detail,
+            "track_count": len(res.tracks),
+            "tracks": self._format_preview_tracks(res.tracks),
+        }
+
+    def test_template(
+        self,
+        template_key: str,
+        selection_params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Resolve a built-in template's tracks in dry-run mode without touching Cast."""
+        tpl = BUILTIN_SCENE_TEMPLATES.get(template_key)
+        if tpl is None:
+            raise KeyError(template_key)
+        merged_params = default_params_for_template(template_key)
+        if selection_params is not None:
+            if not isinstance(selection_params, dict):
+                raise ValueError("selection_params must be a dictionary")
+            merged_params.update(selection_params)
+        sel_type, params = validate_scene_selection(tpl["selection_type"], merged_params)
+        plex = self.plex_provider()
+        if plex is None:
+            raise ValueError("Plex is not connected")
+        res = resolve_scene_selection(
+            plex,
+            sel_type,
+            params,
+            gemini_api_key=self._gemini_api_key(),
+        )
+        available = bool(res.available and res.tracks)
+        return {
+            "template_key": template_key,
+            "name": tpl["default_name"],
+            "selection_type": sel_type,
+            "selection_params": params,
+            "dry_run": True,
+            "available": available,
+            "status": "available" if available else "unavailable",
+            "reason": None if available else (res.reason or "Template selection returned no tracks"),
+            "source": res.source,
+            "selection_detail": res.detail,
+            "track_count": len(res.tracks),
+            "tracks": self._format_preview_tracks(res.tracks),
         }
 
     def execute_pubsub_message(
@@ -884,6 +1315,11 @@ class VoiceSceneExecutor:
             return {"status": "scene_deleted", "scene_id": scene_id}
         if not scene.get("enabled", True):
             return {"status": "scene_disabled", "scene_id": scene_id}
+        if (
+            scene.get("scene_kind") == "builtin"
+            and not self.registry.get_builtin_config().get("enabled", False)
+        ):
+            return {"status": "builtin_scenes_disabled", "scene_id": scene_id}
         if scene.get("destination_device_id") != device_id:
             return {"status": "destination_mismatch", "scene_id": scene_id, "device_id": device_id}
 
@@ -901,6 +1337,13 @@ class VoiceSceneExecutor:
             or is_cast_group(record.get("model"), record.get("speaker_name") or record.get("name"))
         ):
             return {"status": "group_target_rejected", "scene_id": scene_id, "device_id": device_id}
+
+        safety_policy = scene.get("safety_policy") or "idle_only"
+        if safety_policy not in SUPPORTED_SAFETY_POLICIES:
+            return {"status": "invalid_safety_policy", "scene_id": scene_id, "device_id": device_id}
+        allowed_states = (
+            {"idle"} if safety_policy == "idle_only" else {"idle", "plex_active", "plex_paused"}
+        )
 
         dry_run = bool(self.force_dry_run or scene.get("dry_run", True))
         speaker_label = record.get("speaker_name")
@@ -921,7 +1364,18 @@ class VoiceSceneExecutor:
                 return {"status": "cast_uuid_mismatch", "scene_id": scene_id, "device_id": device_id}
 
             state = self.inspector(speaker)
-            if state.classification != "idle":
+            if (
+                not dry_run
+                and state.classification in {"plex_active", "plex_paused"}
+                and getattr(speaker, "active_voice_scene_id", None) == scene_id
+            ):
+                activity.record("Google Home", "voice scene already playing", speaker_label)
+                return {
+                    "status": "already_playing",
+                    "scene_id": scene_id,
+                    "device_id": device_id,
+                }
+            if state.classification not in allowed_states:
                 activity.record("Google Home", f"voice scene skipped: {state.classification}", speaker_label)
                 return {
                     "status": f"skipped_{state.classification}",
@@ -932,6 +1386,7 @@ class VoiceSceneExecutor:
             if (
                 not dry_run
                 and time.monotonic() - self._started.get(device_id, 0) < self.duplicate_window
+                and self._last_scene.get(device_id) == scene_id
             ):
                 return {"status": "duplicate_suppressed", "scene_id": scene_id, "device_id": device_id}
 
@@ -941,7 +1396,12 @@ class VoiceSceneExecutor:
             initial_generation = state.queue_generation
 
             try:
-                tracks = _resolve_scene_tracks(plex, scene)
+                selection = resolve_scene_selection(
+                    plex,
+                    scene["selection_type"],
+                    scene.get("selection_params") or {},
+                    gemini_api_key=self._gemini_api_key(),
+                )
             except Exception as exc:
                 log.warning(
                     "Voice scene selection failed scene_id=%s device_id=%s error=%s",
@@ -953,11 +1413,19 @@ class VoiceSceneExecutor:
 
             if self.plex_provider() is not plex:
                 return {"status": "plex_changed", "scene_id": scene_id, "device_id": device_id}
+            if not selection.available:
+                return {
+                    "status": "selection_unavailable",
+                    "scene_id": scene_id,
+                    "device_id": device_id,
+                    "reason": selection.reason,
+                }
+            tracks = list(selection.tracks)
             if not tracks:
                 return {"status": "selection_empty", "scene_id": scene_id, "device_id": device_id}
 
             state = self.inspector(speaker)
-            if state.classification != "idle":
+            if state.classification not in allowed_states:
                 return {
                     "status": f"revalidation_{state.classification}",
                     "scene_id": scene_id,
@@ -974,36 +1442,9 @@ class VoiceSceneExecutor:
 
             with queue_lock:
                 queue = _queue_snapshot(speaker)
-                if queue.generation != initial_generation or queue.has_unresolved_queue_state:
-                    return {"status": "queue_changed", "scene_id": scene_id, "device_id": device_id}
-                media_status = getattr(speaker.cast.media_controller, "status", None)
-                if (
-                    getattr(media_status, "media_session_id", None) is not None
-                    or str(getattr(media_status, "player_state", "UNKNOWN")).upper()
-                    in {"PLAYING", "PAUSED", "BUFFERING"}
-                ):
-                    return {"status": "cast_state_changed", "scene_id": scene_id, "device_id": device_id}
-                receiver_status = getattr(speaker.cast, "status", None)
-                if getattr(receiver_status, "app_id", None) != state.receiver_app_id:
-                    return {"status": "cast_state_changed", "scene_id": scene_id, "device_id": device_id}
-                if (
-                    state.receiver_is_standby is not None
-                    and getattr(receiver_status, "is_stand_by", None) is not None
-                    and getattr(receiver_status, "is_stand_by", None) != state.receiver_is_standby
-                ):
-                    return {"status": "cast_state_changed", "scene_id": scene_id, "device_id": device_id}
-                group_state = getattr(speaker, "cast_group_state", None)
-                if group_state is not None:
-                    group_classification = _lock_check_groups(
-                        group_state,
-                        getattr(speaker.cast, "uuid", None),
-                    )
-                    if group_classification != "clear":
-                        return {
-                            "status": f"group_{group_classification}",
-                            "scene_id": scene_id,
-                            "device_id": device_id,
-                        }
+                lock_error = _verify_lock_session_state(speaker, state, queue, initial_generation)
+                if lock_error is not None:
+                    return {"status": lock_error, "scene_id": scene_id, "device_id": device_id}
                 if self.plex_provider() is not plex:
                     return {"status": "plex_changed", "scene_id": scene_id, "device_id": device_id}
 
@@ -1026,6 +1467,8 @@ class VoiceSceneExecutor:
                 if message_id and not self.message_deduper.reserve(message_id):
                     return {"status": "duplicate_suppressed", "scene_id": scene_id, "device_id": device_id}
                 self._started[device_id] = time.monotonic()
+                self._last_scene[device_id] = scene_id
+                speaker.active_voice_scene_id = scene_id
                 try:
                     speaker.replace(tracks, repeat=False)
                 except Exception as exc:

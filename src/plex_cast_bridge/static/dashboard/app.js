@@ -3,6 +3,7 @@ import { initMusicIndex } from './music-index.js';
 import { createDjHelpers } from './dj.js';
 import { initMaintenance } from './maintenance.js';
 import { initGoogleHome } from './google-home.js';
+import { initScenes } from './scenes.js';
 import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingState, pctFromUnit, unitFromPct } from './util.js';
 
 
@@ -94,20 +95,27 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
     const hash = location.hash || '#player';
     const settings = hash === '#settings';
     const dj = hash === '#dj';
+    const scenesView = hash === '#scenes';
     const speakersView = hash === '#speakers';
-    const player = !settings && !dj && !speakersView;
+    const player = !settings && !dj && !scenesView && !speakersView;
     $('playerPage').hidden = !player;
     $('djPage').hidden = !dj;
     $('settingsPage').hidden = !settings;
+    $('scenesPage').hidden = !scenesView;
     $('speakersPage').hidden = !speakersView;
     $('navPlayer').removeAttribute('aria-current');
     $('navDj').removeAttribute('aria-current');
+    $('navScenes').removeAttribute('aria-current');
     $('navSpeakers').removeAttribute('aria-current');
     $('navSettings').removeAttribute('aria-current');
     if (settings) {
       $('navSettings').setAttribute('aria-current', 'page');
       document.title = 'Settings — Plex Cast Bridge';
       refreshPlexStatus();
+    } else if (scenesView) {
+      $('navScenes').setAttribute('aria-current', 'page');
+      document.title = 'Voice Scenes — Plex Cast Bridge';
+      loadScenesPage();
     } else if (speakersView) {
       $('navSpeakers').setAttribute('aria-current', 'page');
       document.title = 'Speakers — Plex Cast Bridge';
@@ -985,6 +993,8 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
 
 
   const { refreshGoogleHome, refreshGoogleHomePairing } = initGoogleHome({ $, api, announce, copyText, loadSpeakers });
+
+  const { loadScenesPage } = initScenes({ $, api, announce, getSpeakers: () => speakers });
 
   const { refreshSavedMixes, speakerOptions: refreshMixSpeakers } = initMixes({ $, api, announce, getSpeakers: () => speakers, getSelected: () => selected });
 

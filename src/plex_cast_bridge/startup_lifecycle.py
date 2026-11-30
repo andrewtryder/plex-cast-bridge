@@ -157,6 +157,11 @@ def build_pubsub_dispatch(
                 scene_executor = VoiceSceneExecutor(
                     cast=app.state.cast,
                     plex_provider=lambda: getattr(app.state, "plex", None),
+                    gemini_api_key_provider=lambda: (
+                        app.state.settings.gemini_api_key.get_secret_value()
+                        if getattr(getattr(app.state, "settings", None), "gemini_api_key", None)
+                        else ""
+                    ),
                 )
             return await run_in_threadpool(
                 scene_executor.execute_pubsub_message,

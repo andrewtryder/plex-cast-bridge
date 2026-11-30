@@ -36,6 +36,7 @@
     <nav class="primary-nav" aria-label="Main navigation">
       <a id="navPlayer" href="#player" aria-current="page">Player</a>
       <a id="navDj" href="#dj">DJ</a>
+      <a id="navScenes" href="#scenes">Scenes</a>
       <a id="navSpeakers" href="#speakers">Speakers</a>
     </nav>
     <div class="masthead-right">
@@ -174,6 +175,47 @@
       <h2 id="savedMixesHeading" class="section-title">Saved mixes</h2>
       <p class="section-description">Saved by the bridge; these do not change your Plex playlists.</p>
       <div id="savedMixes" aria-live="polite"></div>
+    </section>
+  </section>
+
+  <section class="page page-scenes" id="scenesPage" hidden aria-label="Voice Scenes">
+    <div class="section-top">
+      <h2 class="section-title">Voice Scenes</h2>
+      <button type="button" class="plain-button" id="scenesRefresh">
+        <svg class="icon sm" aria-hidden="true"><use href="#refresh-icon"/></svg>
+        <span>Refresh</span>
+      </button>
+    </div>
+    <p class="section-description">Named Google Home Scenes for Plex playback. Built-in templates stay off until you enable them here. Scene names are visible to Google; selection rules stay on the bridge.</p>
+    <div id="scenesVoicePhrase" class="conn-card"></div>
+    <div class="conn-card" id="scenesBuiltinPanel">
+      <h3 class="conn-title">Built-in templates</h3>
+      <label class="mode-item"><input type="checkbox" id="scenesGlobalEnable"><span>Enable built-in Voice Scenes</span></label>
+      <label class="field-label" for="scenesDefaultDest">Default speaker</label>
+      <select id="scenesDefaultDest" class="field-select"></select>
+      <label class="field-label" for="scenesDefaultPolicy">Default playback policy</label>
+      <select id="scenesDefaultPolicy" class="field-select">
+        <option value="idle_only">Idle only</option>
+        <option value="idle_or_plex_owned">Allow replacing bridge Plex playback</option>
+      </select>
+      <label class="mode-item"><input type="checkbox" id="scenesDefaultDryRun" checked><span>Default dry-run (no Cast playback)</span></label>
+      <div class="conn-actions"><button type="button" class="accent-button" id="scenesSaveGlobal">Save defaults</button></div>
+    </div>
+    <p id="scenesSyncMeta" class="conn-meta" aria-live="polite"></p>
+    <div id="scenesTemplateList"></div>
+    <section class="rule" aria-labelledby="scenesCustomHeading">
+      <h2 id="scenesCustomHeading" class="section-title">Custom scenes</h2>
+      <label class="field-label" for="scenesCustomName">Scene name</label>
+      <input id="scenesCustomName" class="field-select" maxlength="80" placeholder="My evening mix">
+      <label class="field-label" for="scenesCustomDest">Destination</label>
+      <select id="scenesCustomDest" class="field-select"></select>
+      <label class="field-label" for="scenesCustomType">Selection</label>
+      <select id="scenesCustomType" class="field-select">
+        <option value="library_shuffle">Library shuffle</option>
+        <option value="preferred_artist">Preferred artist (set params in API)</option>
+      </select>
+      <div class="conn-actions"><button type="button" class="accent-button" id="scenesCustomCreate">Create custom scene</button></div>
+      <div id="scenesCustomList"></div>
     </section>
   </section>
 

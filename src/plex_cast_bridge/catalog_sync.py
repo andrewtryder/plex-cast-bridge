@@ -179,7 +179,7 @@ def _push_catalog_now(force_sync: bool = True) -> dict[str, Any]:
             overall = "pending"
         else:
             overall = "succeeded"
-        return save_result(
+        saved = save_result(
             {
                 "last_push_status": overall,
                 "last_catalog_upload": "succeeded" if upload_ok else "failed",
@@ -189,19 +189,42 @@ def _push_catalog_now(force_sync: bool = True) -> dict[str, Any]:
                 "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             }
         )
+        _update_scene_sync_status(catalog, overall, saved.get("last_error"))
+        return saved
     except error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:400]
         log.warning("Catalog push HTTP %s: %s", exc.code, detail)
-        return save_result(
+        saved = save_result(
             {
                 "last_push_status": "failed",
                 "last_catalog_upload": "failed",
                 "last_error": f"HTTP {exc.code}: {detail}",
             }
         )
+        _update_scene_sync_status(catalog, "failed", saved.get("last_error"))
+        return saved
     except Exception as exc:
         log.warning("Catalog push failed: %s", exc)
-        return save_result({"last_push_status": "failed", "last_catalog_upload": "failed", "last_error": str(exc)})
+        saved = save_result({"last_push_status": "failed", "last_catalog_upload": "failed", "last_error": str(exc)})
+        _update_scene_sync_status(catalog, "failed", saved.get("last_error"))
+        return saved
+
+
+def _update_scene_sync_status(catalog: dict[str, Any], overall: str, error_msg: str | None) -> None:
+    if overall not in {"succeeded", "failed"}:
+        return
+    if not (store.DATA_DIR / "voice_scenes.json").exists():
+        return
+    try:
+        from .voice_scenes import VoiceSceneRegistry
+
+        VoiceSceneRegistry().mark_sync_result(
+            catalog.get("speakers") or [],
+            status=overall,
+            error=error_msg,
+        )
+    except Exception as exc:
+        log.debug("Could not update voice scene sync status: %s", exc)
 
 
 def reconcile_cloud() -> dict[str, Any]:

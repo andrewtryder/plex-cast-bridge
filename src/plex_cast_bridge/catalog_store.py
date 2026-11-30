@@ -85,6 +85,9 @@ def sanitize_cloud_catalog(catalog: dict[str, Any]) -> dict[str, Any]:
         "voice_cold_start_artist",
     }
     local_scene_keys = {
+        "scene_kind",
+        "template_key",
+        "destination_override",
         "selection_type",
         "selection_params",
         "safety_policy",
