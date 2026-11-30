@@ -4,7 +4,7 @@ function esc(text) {
   return el.innerHTML;
 }
 
-export function initScenes({ $, api, announce, getSpeakers }) {
+export function initScenes({ $, api, announce, getSpeakers, copyText }) {
   let templatesPayload = null;
   let customScenes = [];
 
@@ -25,6 +25,14 @@ export function initScenes({ $, api, announce, getSpeakers }) {
     return opts.join('');
   }
 
+  function availabilityBadge(item) {
+    const avail = item.availability || {};
+    if (avail.available) return '<span class="scene-badge scene-badge--ready">Ready</span>';
+    if (item.requires_gemini) return '<span class="scene-badge scene-badge--warn">Needs Gemini</span>';
+    if (item.uses_optional_music_index) return '<span class="scene-badge scene-badge--warn">Needs Music Index</span>';
+    return `<span class="scene-badge scene-badge--warn">${esc(avail.reason || 'Unavailable')}</span>`;
+  }
+
   function syncBadge(scene) {
     const status = scene?.sync_status || 'unknown';
     const err = scene?.last_sync_error;
@@ -35,9 +43,21 @@ export function initScenes({ $, api, announce, getSpeakers }) {
       not_exposed: 'Hidden from Google Home',
       deleted: 'Deleted',
     };
-    let html = `<span class="conn-meta scene-sync scene-sync--${esc(status)}">${esc(labels[status] || status)}</span>`;
+    const tone = status === 'synced' ? 'ready' : status === 'failed' ? 'err' : 'warn';
+    let html = `<span class="scene-badge scene-badge--${tone} scene-sync scene-sync--${esc(status)}">${esc(labels[status] || status)}</span>`;
     if (err) html += `<span class="conn-meta">${esc(err)}</span>`;
     return html;
+  }
+
+  function triggerPhraseRow(name) {
+    const phrase = `Hey Google, activate ${name}`;
+    return `
+      <div class="scene-trigger-row">
+        <span class="scene-trigger-phrase">“${esc(phrase)}”</span>
+        <button type="button" class="ghost-button btn-sm scene-copy-phrase" data-copy="${esc(phrase)}">Copy</button>
+      </div>
+      <p class="conn-meta">This phrase starts the named mix for this scene — not arbitrary spoken artist requests.</p>
+    `;
   }
 
   function renderTemplates() {
@@ -53,60 +73,59 @@ export function initScenes({ $, api, announce, getSpeakers }) {
       const enabled = Boolean(item.effective_enabled);
       const avail = item.availability || {};
       const canEnable = avail.available && ghExposedSpeakers().length > 0;
-      const meta = [];
-      if (item.uses_optional_music_index) meta.push('Uses music index');
-      if (item.requires_gemini) meta.push('Requires Gemini');
-      if (!avail.available && avail.reason) meta.push(avail.reason);
       card.innerHTML = `
         <div class="conn-row">
           <div>
             <h3 class="conn-title">${esc(item.default_name)}</h3>
             <p class="conn-meta">${esc(item.description || '')}</p>
-            <p class="conn-meta">${esc(meta.join(' · '))}</p>
-            <p class="conn-meta">Availability: ${avail.available ? 'Ready' : esc(avail.reason || 'Unavailable')}</p>
-            ${configured ? syncBadge(scene) : ''}
+            <div class="scene-badges">
+              ${availabilityBadge(item)}
+              ${configured ? syncBadge(scene) : '<span class="scene-badge">Google Home: not configured</span>'}
+            </div>
+            ${enabled || configured ? triggerPhraseRow(scene?.name || item.default_name) : ''}
           </div>
           <div class="conn-actions scene-template-actions" data-template="${esc(item.template_key)}">
-            <label class="mode-item">
-              <input type="checkbox" class="scene-tpl-enable" ${enabled ? 'checked' : ''} ${canEnable ? '' : 'disabled'}>
-              <span>Enabled</span>
-            </label>
+            <div style="display:flex;align-items:center;gap:8px">
+              <span class="conn-meta">Enabled</span>
+              <label class="switch" title="Enable scene">
+                <input type="checkbox" class="scene-tpl-enable" role="switch" ${enabled ? 'checked' : ''} ${canEnable ? '' : 'disabled'} aria-label="Enable ${esc(item.default_name)}">
+              </label>
+            </div>
           </div>
         </div>
-        <div class="picker-grid scene-tpl-fields" data-template="${esc(item.template_key)}"${configured || enabled ? '' : ' hidden'}>
-          </div>
+        <details class="scene-customize scene-tpl-fields" data-template="${esc(item.template_key)}"${configured || enabled ? '' : ' hidden'}>
+          <summary>Customize</summary>
+          <div class="picker-grid form-grid" style="margin-top:12px"></div>
+        </details>
       `;
-      const fields = card.querySelector('.scene-tpl-fields');
+      const fields = card.querySelector('.scene-tpl-fields .picker-grid') || card.querySelector('.scene-tpl-fields');
+      const fieldsWrap = card.querySelector('.scene-tpl-fields .picker-grid') || fields;
       const sceneName = scene?.name || item.default_name;
       const dest = scene?.destination_device_id || templatesPayload.builtin_config?.default_destination_device_id || '';
       const policy = scene?.safety_policy || templatesPayload.builtin_config?.default_safety_policy || 'idle_only';
       const dryRun = scene?.dry_run ?? templatesPayload.builtin_config?.default_dry_run ?? true;
       const overrideDest = Boolean(scene?.destination_override);
-      fields.innerHTML = `
+      fieldsWrap.innerHTML = `
         <div>
           <label class="field-label">Scene name (spoken)</label>
           <input class="field-select scene-tpl-name" value="${esc(sceneName)}" maxlength="80" ${enabled ? '' : 'disabled'}>
         </div>
         <div>
-          <label class="field-label">Destination</label>
-          <select class="field-select scene-tpl-dest" ${enabled ? '' : 'disabled'}>
-            ${speakerOptions(dest)}
-          </select>
-          <label class="mode-item"><input type="checkbox" class="scene-tpl-dest-override" ${overrideDest ? 'checked' : ''} ${enabled ? '' : 'disabled'}><span>Override default speaker</span></label>
+          <label class="field-label">Destination override</label>
+          <select class="field-select scene-tpl-dest" ${enabled ? '' : 'disabled'}>${speakerOptions(dest)}</select>
+          <label class="checkbox-row"><input type="checkbox" class="scene-tpl-dest-override" ${overrideDest ? 'checked' : ''} ${enabled ? '' : 'disabled'}><span>Override default speaker</span></label>
         </div>
         <div>
           <label class="field-label">Playback policy</label>
           <select class="field-select scene-tpl-policy" ${enabled ? '' : 'disabled'}>
             <option value="idle_only" ${policy === 'idle_only' ? 'selected' : ''}>Idle only (default)</option>
-            <option value="idle_or_plex_owned" ${policy === 'idle_or_plex_owned' ? 'selected' : ''}>Allow replacing bridge Plex playback</option>
+            <option value="idle_or_plex_owned" ${policy === 'idle_or_plex_owned' ? 'selected' : ''}>Allow replacing active Plex playback</option>
           </select>
-        </div>
-        <div>
-          <label class="mode-item"><input type="checkbox" class="scene-tpl-dryrun" ${dryRun ? 'checked' : ''} ${enabled ? '' : 'disabled'}><span>Dry-run (no playback)</span></label>
+          <label class="checkbox-row" style="margin-top:8px"><input type="checkbox" class="scene-tpl-dryrun" role="switch" ${dryRun ? 'checked' : ''} ${enabled ? '' : 'disabled'}><span>Dry-run (no Cast playback)</span></label>
         </div>
         <div class="conn-actions">
-          <button type="button" class="ghost-button scene-tpl-preview">Preview selection</button>
-          <button type="button" class="accent-button scene-tpl-save">Save template</button>
+          <button type="button" class="ghost-button btn-sm scene-tpl-preview">Dry-run test</button>
+          <button type="button" class="accent-button btn-sm scene-tpl-save">Save template</button>
         </div>
         <p class="conn-meta scene-tpl-preview-out" role="status" aria-live="polite"></p>
       `;
@@ -132,13 +151,18 @@ export function initScenes({ $, api, announce, getSpeakers }) {
         <div class="conn-row">
           <div>
             <h3 class="conn-title">${esc(scene.name)}</h3>
-            <p class="conn-meta">${esc(scene.selection_type || '')}</p>
-            ${syncBadge(scene)}
+            <div class="scene-badges">${syncBadge(scene)}</div>
+            ${scene.enabled ? triggerPhraseRow(scene.name) : ''}
           </div>
           <div class="conn-actions" data-scene-id="${esc(scene.scene_id)}">
-            <label class="mode-item"><input type="checkbox" class="scene-custom-enabled" ${scene.enabled ? 'checked' : ''}><span>Enabled</span></label>
-            <button type="button" class="ghost-button scene-custom-preview">Preview</button>
-            <button type="button" class="ghost-button scene-custom-delete">Delete</button>
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
+              <span class="conn-meta">Enabled</span>
+              <label class="switch"><input type="checkbox" class="scene-custom-enabled" role="switch" ${scene.enabled ? 'checked' : ''} aria-label="Enable ${esc(scene.name)}"></label>
+            </div>
+            <div class="row-actions">
+              <button type="button" class="ghost-button btn-sm scene-custom-preview">Dry-run test</button>
+              <button type="button" class="ghost-button btn-sm scene-custom-delete">Delete</button>
+            </div>
           </div>
         </div>
         <p class="conn-meta scene-custom-preview-out" role="status"></p>
@@ -234,10 +258,11 @@ export function initScenes({ $, api, announce, getSpeakers }) {
 
     document.querySelectorAll('.scene-tpl-save').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        const fields = btn.closest('.scene-tpl-fields');
-        const key = fields?.dataset.template;
-        if (!key) return;
-        const enableInput = fields.closest('.scene-template-card')?.querySelector('.scene-tpl-enable');
+        const card = btn.closest('.scene-template-card');
+        const fields = card?.querySelector('.picker-grid');
+        const key = card?.querySelector('.scene-tpl-fields')?.dataset.template;
+        if (!key || !fields) return;
+        const enableInput = card?.querySelector('.scene-tpl-enable');
         const patch = {
           enabled: Boolean(enableInput?.checked),
           name: fields.querySelector('.scene-tpl-name')?.value?.trim(),
@@ -262,10 +287,22 @@ export function initScenes({ $, api, announce, getSpeakers }) {
       });
     });
 
+    document.querySelectorAll('.scene-copy-phrase').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        try {
+          await copyText(btn.getAttribute('data-copy'));
+          announce('Phrase copied');
+        } catch (err) {
+          announce(err.message || 'Could not copy');
+        }
+      });
+    });
+
     document.querySelectorAll('.scene-tpl-preview').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        const fields = btn.closest('.scene-tpl-fields');
-        const key = fields?.dataset.template;
+        const card = btn.closest('.scene-template-card');
+        const fields = card?.querySelector('.picker-grid');
+        const key = card?.querySelector('.scene-tpl-fields')?.dataset.template;
         const out = fields?.querySelector('.scene-tpl-preview-out');
         if (!key || !out) return;
         out.textContent = 'Resolving…';
@@ -332,12 +369,23 @@ export function initScenes({ $, api, announce, getSpeakers }) {
   $('scenesSaveGlobal')?.addEventListener('click', () => saveGlobal());
   $('scenesRefresh')?.addEventListener('click', () => loadScenesPage());
 
+  $('scenesCustomType')?.addEventListener('change', () => {
+    const artist = $('scenesCustomArtist');
+    if (!artist) return;
+    artist.hidden = $('scenesCustomType').value !== 'preferred_artist';
+  });
+
   $('scenesCustomCreate')?.addEventListener('click', async () => {
     const name = $('scenesCustomName')?.value?.trim();
     const dest = $('scenesCustomDest')?.value;
     const sel = $('scenesCustomType')?.value || 'library_shuffle';
+    const artistName = $('scenesCustomArtist')?.value?.trim() || '';
     if (!name || !dest) {
       announce('Name and destination are required');
+      return;
+    }
+    if (sel === 'preferred_artist' && !artistName) {
+      announce('Enter a preferred artist name');
       return;
     }
     try {
@@ -347,7 +395,7 @@ export function initScenes({ $, api, announce, getSpeakers }) {
           name,
           destination_device_id: dest,
           selection_type: sel,
-          selection_params: sel === 'library_shuffle' ? { max_tracks: 25 } : {},
+          selection_params: sel === 'library_shuffle' ? { max_tracks: 25 } : { artist: artistName, max_tracks: 25 },
           enabled: true,
           google_home_visible: true,
           safety_policy: 'idle_only',

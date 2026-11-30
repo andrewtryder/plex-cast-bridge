@@ -4,11 +4,14 @@ import { createDjHelpers } from './dj.js';
 import { initMaintenance } from './maintenance.js';
 import { initGoogleHome } from './google-home.js';
 import { initScenes } from './scenes.js';
+import { initLibrary } from './library.js';
 import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingState, pctFromUnit, unitFromPct } from './util.js';
 
 
   const $ = (id) => document.getElementById(id);
   const SPEAKER_KEY = 'plex_cast_selected_speaker';
+  const VOLUME_MEMORY_KEY = 'plex_cast_volume_memory';
+  const THEME_KEY = 'pcb_theme';
   const POLL_MS = 5000;
 
 
@@ -24,6 +27,15 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
   let plexStatus = { linked: false, plex_ready: false };
   let plexPollTimer = null;
   let plexConnecting = false;
+  let volumeBeforeMute = Number(localStorage.getItem(VOLUME_MEMORY_KEY)) || null;
+  let volumeMuted = false;
+  const SETTINGS_TITLES = {
+    connections: 'Connections',
+    playback: 'Playback',
+    library: 'Library',
+    diagnostics: 'Diagnostics',
+    backup: 'Backup',
+  };
 
   localStorage.removeItem('plex_cast_api_key');
 
@@ -65,12 +77,102 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
     if (!ok) throw new Error('Copy command failed');
   }
 
+  function bridgeConnectionLabel() {
+    if (bridgeOk === false) return 'Bridge unreachable';
+    const linked = Boolean(plexStatus.linked || plexStatus.plex_ready);
+    return linked ? 'Local bridge connected' : 'Bridge online · Plex not linked';
+  }
+
   function setConnection(ok, label) {
     bridgeOk = ok;
     const wrap = $('connectionStatus');
     wrap.classList.toggle('is-ok', ok === true);
     wrap.classList.toggle('is-bad', ok === false);
+    wrap.classList.toggle('is-warn', ok === true && String(label).includes('not linked'));
+    wrap.setAttribute('aria-label', label);
+    wrap.setAttribute('title', label);
     $('connectionLabel').textContent = label;
+  }
+
+  function renderSetupBanner() {
+    const banner = $('setupBanner');
+    if (!banner) return;
+    const linked = Boolean(plexStatus.linked || plexStatus.plex_ready);
+    const hasEnabled = enabledSpeakers().length > 0;
+    if (linked && hasEnabled) {
+      banner.hidden = true;
+      return;
+    }
+    banner.hidden = false;
+    $('setupBannerText').textContent = '1. Connect Plex · 2. Enable speakers · 3. Play or enable Voice';
+    const btn = $('setupBannerBtn');
+    if (!linked) {
+      btn.href = '#settings';
+      btn.textContent = 'Connect Plex';
+    } else {
+      btn.href = '#speakers';
+      btn.textContent = 'Enable speakers';
+    }
+  }
+
+  function syncMiniPlayerVisibility(hash) {
+    const route = hash || '#player';
+    const onPlayer = route === '#player';
+    const hasContext = Boolean(selected) || Boolean(lastPlayback?.current_track);
+    const show = !onPlayer && hasContext;
+    const bar = $('miniPlayer');
+    if (bar) bar.hidden = !show;
+    document.body.classList.toggle('has-mini-player', show);
+  }
+
+  function syncMiniPlayerFromPlayback(playback) {
+    const track = playback?.current_track;
+    $('miniPlayerTitle').textContent = track?.title || 'Nothing playing';
+    const artist = track?.artist ? `${track.artist} · ` : '';
+    $('miniPlayerSub').textContent = `${artist}${roomLabel(currentDevice())}`;
+    const playing = playback && isPlayingState(playback.state);
+    $('miniPauseResume').setAttribute('aria-label', playing ? 'Pause playback' : 'Play');
+    const use = $('miniPauseResumeIcon')?.querySelector('use');
+    if (use) use.setAttribute('href', playing ? '#pause-icon' : '#play-icon');
+    const img = $('miniPlayerArt');
+    const ph = $('miniPlayerArtPlaceholder');
+    if (track?.art && img) {
+      img.hidden = false;
+      if (ph) ph.hidden = true;
+      img.src = track.art;
+    } else if (img) {
+      img.hidden = true;
+      img.removeAttribute('src');
+      if (ph) ph.hidden = false;
+    }
+    syncMiniPlayerVisibility(location.hash);
+  }
+
+  function applyTheme(theme) {
+    const next = theme === 'light' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    document.querySelector('meta[name="color-scheme"]')?.setAttribute('content', next);
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', next === 'light' ? '#f7f6f2' : '#121310');
+    localStorage.setItem(THEME_KEY, next);
+    $('themeToggle')?.setAttribute('aria-label', `Switch to ${next === 'light' ? 'dark' : 'light'} theme`);
+  }
+
+  function activateSettingsTab(tab) {
+    if (!SETTINGS_TITLES[tab]) return;
+    $('settingsPageTitle').textContent = SETTINGS_TITLES[tab];
+    document.querySelectorAll('[data-settings-tab]').forEach((b) => {
+      const active = b.getAttribute('data-settings-tab') === tab;
+      b.setAttribute('aria-current', active ? 'true' : 'false');
+      b.setAttribute('aria-selected', active ? 'true' : 'false');
+      b.tabIndex = active ? 0 : -1;
+    });
+    document.querySelectorAll('[data-settings-panel]').forEach((p) => {
+      p.hidden = p.getAttribute('data-settings-panel') !== tab;
+    });
+    if (tab === 'connections') refreshGoogleHome();
+    if (tab === 'playback') refreshPlaybackSettings();
+    if (tab === 'library') refreshMusicIndex();
+    if (tab === 'diagnostics') refreshDiagnostics();
   }
 
 
@@ -97,13 +199,16 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
     const dj = hash === '#dj';
     const scenesView = hash === '#scenes';
     const speakersView = hash === '#speakers';
-    const player = !settings && !dj && !scenesView && !speakersView;
+    const libraryView = hash === '#library';
+    const player = !settings && !dj && !scenesView && !speakersView && !libraryView;
     $('playerPage').hidden = !player;
     $('djPage').hidden = !dj;
     $('settingsPage').hidden = !settings;
     $('scenesPage').hidden = !scenesView;
     $('speakersPage').hidden = !speakersView;
+  $('libraryPage').hidden = !libraryView;
     $('navPlayer').removeAttribute('aria-current');
+    $('navLibrary')?.removeAttribute('aria-current');
     $('navDj').removeAttribute('aria-current');
     $('navScenes').removeAttribute('aria-current');
     $('navSpeakers').removeAttribute('aria-current');
@@ -121,6 +226,10 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
       document.title = 'Speakers — Plex Cast Bridge';
       loadSpeakers();
       refreshGoogleHome();
+    } else if (libraryView) {
+      $('navLibrary')?.setAttribute('aria-current', 'page');
+      document.title = 'Library — Plex Cast Bridge';
+      loadLibraryPage();
     } else if (dj) {
       $('navDj').setAttribute('aria-current', 'page');
       document.title = 'Smart DJ — Plex Cast Bridge';
@@ -130,6 +239,7 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
       $('navPlayer').setAttribute('aria-current', 'page');
       document.title = 'Player — Plex Cast Bridge';
     }
+    syncMiniPlayerVisibility(hash);
     window.scrollTo(0, 0);
   }
 
@@ -164,8 +274,9 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
       plexStatus = await api('/api/plex/status');
       renderPlexStatus();
       if (bridgeOk !== false) {
-        setConnection(true, plexStatus.linked ? 'Local bridge connected' : 'Bridge online · Plex not linked');
+        setConnection(true, bridgeConnectionLabel());
       }
+      renderSetupBanner();
     } catch (err) {
       setConnection(false, 'Bridge unreachable');
       $('plexLinkLabel').textContent = err.message || 'Could not load Plex status';
@@ -288,10 +399,21 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
     $('volume').style.setProperty('--pct', `${v}%`);
     $('volume').setAttribute('aria-valuenow', String(v));
     $('volumeValue').textContent = `${v}%`;
+    const muteBtn = $('muteToggle');
+    if (muteBtn) {
+      const muted = volumeMuted && v === 0;
+      muteBtn.setAttribute('aria-pressed', muted ? 'true' : 'false');
+      muteBtn.textContent = muted ? 'Unmute' : 'Mute';
+    }
+    if (v > 0) {
+      volumeMuted = false;
+      volumeBeforeMute = v;
+      localStorage.setItem(VOLUME_MEMORY_KEY, String(v));
+    }
   }
 
   function setTransportEnabled(enabled) {
-    ['previousTrack', 'pauseResume', 'nextTrack', 'stopTrack', 'volume', 'outputSelect'].forEach((id) => {
+    ['previousTrack', 'pauseResume', 'nextTrack', 'stopTrack', 'volume', 'muteToggle', 'outputSelect'].forEach((id) => {
       const el = $(id);
       if (id === 'outputSelect') {
         el.disabled = !enabledSpeakers().length;
@@ -348,7 +470,9 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
     const state = playback?.state || 'IDLE';
     const playing = isPlayingState(state);
 
-    $('trackTitle').textContent = track?.title || (playback ? 'Idle' : 'Nothing playing');
+    const titleText = track?.title || (playback ? 'Idle' : 'Nothing playing');
+    $('trackTitle').textContent = titleText;
+    $('trackTitle').title = track?.title || '';
     $('trackArtist').textContent = track?.artist || (playback ? 'No track loaded' : 'Choose a speaker and ask the DJ');
     $('trackAlbum').textContent = track?.album || '';
 
@@ -400,6 +524,8 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
     }
 
     renderUpNext(playback?.up_next || []);
+    syncMiniPlayerFromPlayback(playback);
+    renderSetupBanner();
   }
 
   let coverObjectUrl = null;
@@ -433,12 +559,14 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
     list.replaceChildren();
     (items || []).slice(0, 12).forEach((t, idx) => {
       const li = document.createElement('li');
+      li.className = 'queue-row';
       const description = document.createElement('span');
+      description.className = 'queue-row-label';
       description.textContent = `${t.title || 'Track'} — ${t.artist || ''}`;
       li.appendChild(description);
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'ghost-button';
+      btn.className = 'ghost-button btn-sm';
       btn.textContent = 'Remove';
       btn.addEventListener('click', async () => {
         try {
@@ -511,7 +639,7 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
       meta.textContent = bits.length ? bits.join(' · ') : 'No technical details available.';
 
       const nameWrap = document.createElement('div');
-      nameWrap.className = 'device-meta';
+      nameWrap.className = 'device-meta name-wrap-inline';
       nameWrap.style.marginTop = '0.35rem';
       const nameInput = document.createElement('input');
       nameInput.className = 'field-select';
@@ -520,13 +648,13 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
       nameInput.placeholder = 'Kitchen Plex';
       const saveName = document.createElement('button');
       saveName.type = 'button';
-      saveName.className = 'ghost-button';
+      saveName.className = 'ghost-button btn-sm';
       saveName.textContent = 'Save';
       saveName.setAttribute('aria-label', `Save Google Home name for ${d.name}`);
       saveName.addEventListener('click', () => patchSpeaker(d, { google_home_name: nameInput.value.trim() }));
       const cancelName = document.createElement('button');
       cancelName.type = 'button';
-      cancelName.className = 'ghost-button';
+      cancelName.className = 'ghost-button btn-sm';
       cancelName.textContent = 'Cancel';
       cancelName.setAttribute('aria-label', `Cancel Google Home name for ${d.name}`);
       cancelName.addEventListener('click', () => { nameInput.value = ghLabel; });
@@ -590,9 +718,12 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
       ghRow.style.gap = '0.4rem';
       ghRow.append(ghHint, ghLabelEl);
 
-      const coldStart = document.createElement('div');
-      coldStart.className = 'device-desc';
-      coldStart.style.maxWidth = '18rem';
+      const coldDetails = document.createElement('details');
+      coldDetails.className = 'device-cold-start';
+      const coldSummary = document.createElement('summary');
+      coldSummary.textContent = 'Voice Cold Start';
+      const coldBody = document.createElement('div');
+      coldBody.className = 'device-cold-start-body';
       const coldToggleLabel = document.createElement('label');
       coldToggleLabel.className = 'switch';
       const coldToggle = document.createElement('input');
@@ -603,11 +734,10 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
       coldToggle.addEventListener('change', () => patchSpeaker(d, { voice_cold_start_enabled: coldToggle.checked }, coldToggle));
       coldToggleLabel.appendChild(coldToggle);
       const coldHead = document.createElement('div');
-      coldHead.style.display = 'flex';
-      coldHead.style.alignItems = 'center';
-      coldHead.style.justifyContent = 'space-between';
-      coldHead.append(document.createTextNode('Voice Cold Start'), coldToggleLabel);
-      const coldExplain = document.createElement('div');
+      coldHead.className = 'device-cold-start-head';
+      coldHead.append(document.createTextNode('Enabled'), coldToggleLabel);
+      const coldExplain = document.createElement('p');
+      coldExplain.className = 'device-meta';
       coldExplain.textContent = 'When idle, resume can start this selection. Paused Plex sessions resume normally.';
       const selection = document.createElement('select');
       selection.className = 'field-select';
@@ -624,20 +754,23 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
       artist.setAttribute('aria-label', `Preferred artist for ${d.name}`);
       artist.addEventListener('change', () => patchSpeaker(d, { voice_cold_start_artist: artist.value.trim() }, artist));
       selection.addEventListener('change', () => { artist.hidden = selection.value !== 'artist'; });
-      const voiceHelp = document.createElement('div');
+      const voiceHelp = document.createElement('p');
+      voiceHelp.className = 'device-meta';
       voiceHelp.textContent = `Try “Hey Google, resume ${ghLabel}.” Google may not route arbitrary artist or “play music” requests to this device.`;
-      const routingNote = document.createElement('div');
+      const routingNote = document.createElement('p');
+      routingNote.className = 'device-meta';
       routingNote.textContent = 'A paused Plex session resumes as usual. This fallback only starts music after the bridge positively confirms the Cast receiver is idle.';
-      coldStart.append(coldHead, coldExplain, selection, artist, voiceHelp, routingNote);
+      coldBody.append(coldHead, coldExplain, selection, artist, voiceHelp, routingNote);
+      coldDetails.append(coldSummary, coldBody);
 
       const forgetBtn = document.createElement('button');
       forgetBtn.type = 'button';
-      forgetBtn.className = 'ghost-button';
+      forgetBtn.className = 'ghost-button btn-sm';
       forgetBtn.textContent = 'Forget';
       forgetBtn.title = 'Remove virtual Plex device from Google Home on next sync';
       forgetBtn.addEventListener('click', () => forgetSpeaker(d));
 
-      actions.append(playRow, ghRow, coldStart, forgetBtn);
+      actions.append(playRow, ghRow, coldDetails, forgetBtn);
       row.append(icon, text, actions);
       list.appendChild(row);
     });
@@ -650,7 +783,7 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
     });
     const data = await readJson(res);
     if (!res.ok) throw new Error(errorDetail(data, `HTTP ${res.status}`));
-    setConnection(true, 'Local bridge connected');
+    if (bridgeOk !== false) setConnection(true, bridgeConnectionLabel());
     return data;
   }
 
@@ -675,6 +808,8 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
       speakers = norm.speakers;
       renderDevices();
       updateOutputSelect();
+      renderSetupBanner();
+      syncMiniPlayerVisibility(location.hash);
       if (forceScan) {
         const msg = norm.summary?.message || `Scan complete. Found ${speakers.length} device${speakers.length === 1 ? '' : 's'}.`;
         announce(msg);
@@ -879,6 +1014,41 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
     await sendTransport('stop');
     announce('Playback stopped');
   });
+  $('miniPauseResume')?.addEventListener('click', async () => {
+    if (!selected) return;
+    const playing = isPlayingState(lastPlayback?.state);
+    await sendTransport(playing ? 'pause' : 'resume');
+  });
+  $('miniNextTrack')?.addEventListener('click', () => sendTransport('next'));
+  $('muteToggle')?.addEventListener('click', async () => {
+    if (!selected) return;
+    const slider = $('volume');
+    const pct = Number(slider.value);
+    if (!volumeMuted && pct > 0) {
+      volumeBeforeMute = pct;
+      localStorage.setItem(VOLUME_MEMORY_KEY, String(pct));
+      volumeMuted = true;
+      paintVolume(0);
+      try {
+        await sendTransport('volume', { volume: 0 });
+      } catch (err) {
+        announce(err.message || 'Could not mute');
+      }
+      return;
+    }
+    const restore = volumeBeforeMute || Number(localStorage.getItem(VOLUME_MEMORY_KEY)) || 20;
+    volumeMuted = false;
+    paintVolume(restore);
+    try {
+      await sendTransport('volume', { volume: restore / 100 });
+    } catch (err) {
+      announce(err.message || 'Could not restore volume');
+    }
+  });
+  $('themeToggle')?.addEventListener('click', () => {
+    const current = document.documentElement.getAttribute('data-theme') || 'dark';
+    applyTheme(current === 'light' ? 'dark' : 'light');
+  });
   $('scanButton').addEventListener('click', () => loadSpeakers(true));
 
   document.querySelectorAll('[name="djMode"]').forEach((r) => {
@@ -913,16 +1083,23 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
   });
 
   document.querySelectorAll('[data-settings-tab]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const tab = btn.getAttribute('data-settings-tab');
-      document.querySelectorAll('[data-settings-tab]').forEach((b) => b.setAttribute('aria-current', b === btn ? 'true' : 'false'));
-      document.querySelectorAll('[data-settings-panel]').forEach((p) => {
-        p.hidden = p.getAttribute('data-settings-panel') !== tab;
-      });
-      if (tab === 'connections') refreshGoogleHome();
-      if (tab === 'playback') refreshPlaybackSettings();
-      if (tab === 'library') refreshMusicIndex();
-      if (tab === 'diagnostics') refreshDiagnostics();
+    btn.addEventListener('click', () => activateSettingsTab(btn.getAttribute('data-settings-tab')));
+    btn.addEventListener('keydown', (e) => {
+      const tabs = [...document.querySelectorAll('[data-settings-tab]')];
+      const idx = tabs.indexOf(btn);
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        tabs[(idx + 1) % tabs.length].focus();
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        tabs[(idx - 1 + tabs.length) % tabs.length].focus();
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        tabs[0].focus();
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        tabs[tabs.length - 1].focus();
+      }
     });
   });
 
@@ -994,13 +1171,20 @@ import { readJson, errorDetail, deviceKind, iconForKind, roomLabel, isPlayingSta
 
   const { refreshGoogleHome, refreshGoogleHomePairing } = initGoogleHome({ $, api, announce, copyText, loadSpeakers });
 
-  const { loadScenesPage } = initScenes({ $, api, announce, getSpeakers: () => speakers });
+  const { loadScenesPage } = initScenes({ $, api, announce, getSpeakers: () => speakers, copyText });
+
+  const { loadLibraryPage } = initLibrary({
+    $, api, announce, getSelected: () => selected,
+    onPlayback: (data) => { if (data) applyPlayback(data); },
+  });
 
   const { refreshSavedMixes, speakerOptions: refreshMixSpeakers } = initMixes({ $, api, announce, getSpeakers: () => speakers, getSelected: () => selected });
 
   const { refreshMusicIndex } = initMusicIndex({ $, api, announce });
 
   const { refreshDiagnostics } = initMaintenance({ $, api, announce, jsonHeaders });
+
+  applyTheme(localStorage.getItem(THEME_KEY) || (window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'));
 
   window.addEventListener('hashchange', updateView);
   if (!location.hash) location.hash = '#player';

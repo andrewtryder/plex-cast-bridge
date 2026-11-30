@@ -7,9 +7,13 @@ export function initMusicIndex({ $, api, announce }) {
       $('indexSchedule').value = data.settings.schedule;
       $('aiMixEnabled').checked = data.settings.ai_enabled;
       const scan = data.scan;
-      $('indexStatus').textContent = `Status: ${scan.status} · scanned ${scan.scanned} · last successful scan: ${scan.completed_at || 'never'}${scan.error ? ' · ' + scan.error : ''}`;
-      const counts = data.counts, quality = data.quality;
-      $('indexQuality').textContent = `${counts.tracks} tracks · ${counts.artists} artists · ${counts.albums} albums. Artist and album: ${quality.tracks_with_artist_and_album}/${counts.tracks} tracks; genres: ${quality.tracks_with_genres}/${counts.tracks}; moods: ${quality.tracks_with_moods}/${counts.tracks}; play counts: ${quality.tracks_with_play_count}/${counts.tracks}; albums with year: ${quality.albums_with_year}/${counts.albums}.`;
+      const scanned = scan.scanned == null ? 0 : scan.scanned;
+      $('indexStatus').textContent = `Status: ${scan.status || 'unknown'} · scanned ${scanned} · last successful scan: ${scan.completed_at || 'never'}${scan.error ? ' · ' + scan.error : ''}`;
+      const counts = data.counts || {};
+      const quality = data.quality || {};
+      const n = (v) => (v == null ? 0 : v);
+      const tracks = n(counts.tracks);
+      $('indexQuality').textContent = `${tracks} tracks · ${n(counts.artists)} artists · ${n(counts.albums)} albums. Artist and album: ${n(quality.tracks_with_artist_and_album)}/${tracks} tracks; genres: ${n(quality.tracks_with_genres)}/${tracks}; moods: ${n(quality.tracks_with_moods)}/${tracks}; play counts: ${n(quality.tracks_with_play_count)}/${tracks}; albums with year: ${n(quality.albums_with_year)}/${n(counts.albums)}.`;
       clearTimeout(timer);
       if (scan.status === 'running') timer = setTimeout(refreshMusicIndex, 2000);
     } catch (err) { $('indexStatus').textContent = err.message || 'Index status unavailable'; }

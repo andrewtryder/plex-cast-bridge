@@ -16,12 +16,16 @@ export function initMixes({ $, api, announce, getSpeakers, getSelected }) {
     list.replaceChildren();
     tracks.forEach((track, index) => {
       const li = document.createElement('li');
+      li.className = 'mix-row';
       const label = document.createElement('span');
+      label.className = 'mix-row-label';
       label.textContent = track.missing ? `Unavailable track ${track.rating_key}` : `${track.title} — ${track.artist || 'Unknown artist'}${track.album ? ' · ' + track.album : ''}`;
       li.appendChild(label);
+      const actions = document.createElement('div');
+      actions.className = 'row-actions';
       for (const [title, offset] of [['Move up', -1], ['Move down', 1], ['Remove', 0]]) {
         const button = document.createElement('button');
-        button.type = 'button'; button.className = 'ghost-button'; button.textContent = title;
+        button.type = 'button'; button.className = 'ghost-button btn-sm'; button.textContent = title;
         button.setAttribute('aria-label', `${title}: ${track.title || track.rating_key}`);
         button.disabled = offset === -1 ? index === 0 : offset === 1 ? index === tracks.length - 1 : false;
         button.addEventListener('click', () => {
@@ -29,8 +33,9 @@ export function initMixes({ $, api, announce, getSpeakers, getSelected }) {
           else [tracks[index], tracks[index + offset]] = [tracks[index + offset], tracks[index]];
           renderPreview();
         });
-        li.appendChild(button);
+        actions.appendChild(button);
       }
+      li.append(actions);
       list.appendChild(li);
     });
     $('mixSave').textContent = editingId ? 'Save changes' : 'Save mix';
@@ -43,11 +48,16 @@ export function initMixes({ $, api, announce, getSpeakers, getSelected }) {
       list.replaceChildren();
       if (!data.mixes.length) { list.textContent = 'No saved mixes yet.'; return; }
       for (const mix of data.mixes) {
-        const row = document.createElement('div'), label = document.createElement('span');
+        const row = document.createElement('div');
+        row.className = 'mix-row';
+        const label = document.createElement('span');
+        label.className = 'mix-row-label';
         label.textContent = `${mix.name} · ${mix.track_count} tracks`;
         row.appendChild(label);
+        const actions = document.createElement('div');
+        actions.className = 'row-actions';
         const edit = document.createElement('button');
-        edit.type = 'button'; edit.className = 'ghost-button'; edit.textContent = 'Open';
+        edit.type = 'button'; edit.className = 'ghost-button btn-sm'; edit.textContent = 'Open';
         edit.setAttribute('aria-label', `Open ${mix.name}`);
         edit.addEventListener('click', async () => {
           try {
@@ -58,14 +68,16 @@ export function initMixes({ $, api, announce, getSpeakers, getSelected }) {
           } catch (err) { announce(err.message || 'Could not open mix'); }
         });
         const remove = document.createElement('button');
-        remove.type = 'button'; remove.className = 'ghost-button'; remove.textContent = 'Delete';
+        remove.type = 'button'; remove.className = 'ghost-button btn-sm'; remove.textContent = 'Delete';
         remove.setAttribute('aria-label', `Delete ${mix.name}`);
         remove.addEventListener('click', async () => {
           if (!window.confirm(`Delete the saved mix “${mix.name}”?`)) return;
           try { await api(`/api/mixes/${mix.id}`, {method: 'DELETE'}); if (editingId === mix.id) { editingId = null; $('mixPreview').hidden = true; } await refreshSavedMixes(); }
           catch (err) { announce(err.message || 'Could not delete mix'); }
         });
-        row.append(edit, remove); list.appendChild(row);
+        actions.append(edit, remove);
+        row.append(actions);
+        list.appendChild(row);
       }
     } catch (err) { list.textContent = err.message || 'Saved mixes unavailable'; }
   }
