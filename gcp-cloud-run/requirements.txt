@@ -21,7 +21,7 @@ cryptography==50.0.2
     # via
     #   google-auth
     #   pyjwt
-fastapi==0.165.0
+fastapi==0.168.1
 google-api-core==2.44.0
     # via
     #   google-cloud-core
@@ -39,9 +39,9 @@ google-cloud-core==2.8.0
     # via
     #   google-cloud-firestore
     #   google-cloud-storage
-google-cloud-firestore==2.34.1
-google-cloud-pubsub==2.44.0
-google-cloud-storage==3.17.1
+google-cloud-firestore==2.34.3
+google-cloud-pubsub==2.44.1
+google-cloud-storage==3.18.1
 google-crc32c==1.9.0
     # via
     #   google-cloud-storage
@@ -115,7 +115,7 @@ pydantic==2.14.4
     #   pydantic-settings
 pydantic-core==2.50.5
     # via pydantic
-pydantic-settings==2.16.3
+pydantic-settings==2.16.4
 pyjwt==2.15.1
 python-dotenv==1.2.4
     # via
